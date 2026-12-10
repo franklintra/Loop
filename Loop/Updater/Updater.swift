@@ -52,10 +52,8 @@ final class Updater: ObservableObject {
         self.includeDevelopmentVersionsObserver = nil
         self.updatesEnabledObserver = nil
 
-        // Set up observers and tasks after initialization is complete
-        Task {
-            setupObserversAndTasks()
-        }
+        // This build never checks for, downloads or installs updates: no
+        // observers, no periodic tasks, no network requests.
     }
 
     private func setupObserversAndTasks() {
@@ -69,7 +67,11 @@ final class Updater: ObservableObject {
         updatesEnabledObserver = makeUpdatesEnabledObserver()
     }
 
+    /// This fork is built locally and never updates itself.
+    static let updatesDisabledInThisBuild = true
+
     private static func checkIfUpdatesEnabled() -> Bool {
+        if updatesDisabledInThisBuild { return false }
         if ProcessInfo.processInfo.isEnvironmentFlagEnabled("LOOP_SKIP_UPDATE_CHECK") {
             return false
         }
@@ -179,6 +181,8 @@ final class Updater: ObservableObject {
 
     /// Pulls the latest release information from GitHub and updates the app state accordingly.
     func fetchLatestInfo(bypassUpdatesEnabled: Bool = false) async {
+        // Updates are disabled in this build (no network requests).
+        if Self.updatesDisabledInThisBuild { return }
         // Don't run update checks while actively downloading
         if downloader.isDownloading == true {
             return
@@ -263,6 +267,9 @@ final class Updater: ObservableObject {
 
     /// Downloads the update from GitHub and installs it
     func downloadAndInstallUpdate() async throws {
+        if Self.updatesDisabledInThisBuild {
+            throw UpdateError.installationFailed("Updates are disabled in this build.")
+        }
         guard let manifest = updateManifest else {
             let error = UpdateError.installationFailed(
                 "No update information is available. Please check for updates again and retry."

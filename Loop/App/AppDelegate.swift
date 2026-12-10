@@ -49,7 +49,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         LaunchAtLoginManager.shared.start()
 
         UNUserNotificationCenter.current().delegate = self
-        AppDelegate.requestNotificationAuthorization()
 
         // Register for URL handling
         NSAppleEventManager.shared().setEventHandler(
@@ -70,12 +69,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             LoopSocketManager.shared.start()
             WindowDragManager.shared.addObservers()
             StashManager.shared.start()
+            TrackpadGesturesBridge.shared.start()
             AccessibilityManager.requestAccess()
-
-            // Wait for the app to settle before showing the update window
-            try? await Task.sleep(for: .seconds(5))
-            await Updater.shared.fetchLatestInfo()
-            await Updater.shared.showUpdateWindowIfEligible()
         }
     }
 
