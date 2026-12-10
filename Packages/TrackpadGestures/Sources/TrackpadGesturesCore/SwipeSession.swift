@@ -9,11 +9,13 @@ public struct SwipeSession {
         case window
         /// Move the window to the neighbouring screen (modifier held).
         case screenMove
-        /// General modifier held: sideways moves the window to the next
-        /// Mission Control space, vertical snaps to the top or bottom half.
+        /// General modifier held (Swish): sideways moves the window to the next
+        /// Mission Control space, up toggles full screen, down closes the
+        /// window, down twice (or tap, hold and down) quits the app.
         case generalModifier
-        /// Swipe on the menu bar: minimize / restore all windows on that screen.
-        case menubar
+        /// Swipe on the menu bar: minimize / restore all windows on that
+        /// screen; twice, or with the secondary modifier, on all screens.
+        case menubar(secondary: Bool)
         /// Swipe on a Dock icon.
         case dock(secondary: Bool)
     }
@@ -45,6 +47,14 @@ public struct SwipeSession {
     /// Starts another stroke in the same gesture (fingers lifted and put back).
     public mutating func beginStroke() {
         strokes += 1
+        rest()
+    }
+
+    /// The fingers rested without lifting. Swish: "To invoke the same direction
+    /// multiple times, pause your finger movement momentarily (until you feel
+    /// haptic feedback) and then continue the motion without lifting." The next
+    /// movement may register the same direction again.
+    public mutating func rest() {
         accX = 0
         accY = 0
         lastStep = nil
@@ -83,19 +93,18 @@ public struct SwipeSession {
         case .screenMove:
             return steps.last.map { .moveScreen($0) } ?? .none
         case .generalModifier:
-            switch steps.last {
-            case .left?: return .moveSpace(.left)
-            case .right?: return .moveSpace(.right)
-            case .up?: return .layout(.topHalf)
-            case .down?: return .layout(.bottomHalf)
-            case nil: return .none
+            guard let last = steps.last else { return .none }
+            let downs = steps.reversed().prefix { $0 == .down }.count
+            switch last {
+            case .left, .right: return .moveSpace(last)
+            case .up: return .toggleFullScreen
+            case .down: return downs >= 2 || context.hold ? .quitApp : .close
             }
-        case .menubar:
-            switch steps.last {
-            case .down?: return .minimizeAll
-            case .up?: return .unminimizeAll
-            default: return .none
-            }
+        case .menubar(let secondary):
+            guard let last = steps.last, !last.isHorizontal else { return .none }
+            let count = steps.reversed().prefix { $0 == last }.count
+            let all = secondary || count >= 2
+            return last == .down ? .minimizeAll(allScreens: all) : .unminimizeAll(allScreens: all)
         case .dock:
             return .none
         }
@@ -108,6 +117,7 @@ public struct SwipeSession {
 
     /// The gesture is complete once this outcome is applied (no follow-up strokes).
     public var endsOnLift: Bool {
-        (mode == .window || mode == .generalModifier) && Resolver.endsGesture(outcome)
+        if case .dock = mode { return true }
+        return Resolver.endsGesture(outcome)
     }
 }

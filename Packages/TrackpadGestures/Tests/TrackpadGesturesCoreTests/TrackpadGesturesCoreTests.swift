@@ -83,6 +83,8 @@ struct GrammarTests {
             let expected = Layout.allCases.filter { l in
                 switch l {
                 case .ninth: return grid == .ninths
+                // Two- and four-ninths are trackpad-only (Resolver), not keyboard steps.
+                case .cells: return false
                 case .topLeftSixth, .topCenterSixth, .topRightSixth,
                      .bottomLeftSixth, .bottomCenterSixth, .bottomRightSixth: return grid != .ninths
                 default: return true
@@ -156,7 +158,7 @@ struct ResolverTests {
         #expect(Resolver.endsGesture(.moveSpace(.left)))
     }
 
-    @Test("General modifier: sideways moves space, vertical snaps a half")
+    @Test("General modifier (Swish): sideways moves space, down closes, down twice quits, up full screen")
     func generalModifierMode() {
         var s = SwipeSession(mode: .generalModifier, threshold: 10)
         s.step(.right)
@@ -164,8 +166,19 @@ struct ResolverTests {
         #expect(s.endsOnLift)
         var v = SwipeSession(mode: .generalModifier, threshold: 10)
         v.step(.down)
-        #expect(v.outcome == .layout(.bottomHalf))
+        #expect(v.outcome == .close)
         #expect(!v.endsOnLift)
+        #expect(Resolver.waitsForFollowUp(.close))
+        v.beginStroke()
+        v.step(.down)
+        #expect(v.outcome == .quitApp)
+        #expect(v.endsOnLift)
+        var h = SwipeSession(mode: .generalModifier, context: GestureContext(hold: true), threshold: 10)
+        h.step(.down)
+        #expect(h.outcome == .quitApp)
+        var u = SwipeSession(mode: .generalModifier, threshold: 10)
+        u.step(.up)
+        #expect(u.outcome == .toggleFullScreen)
     }
 
     @Test("Swiping toward the side a half already occupies moves it to the next screen")
@@ -202,14 +215,15 @@ struct ResolverTests {
         for c in 0..<3 { for r in 0..<3 { #expect(reached.contains(.ninth(col: c, row: r)), "missing \(c),\(r)") } }
     }
 
-    @Test("Minimize ends the gesture immediately (regression: minimize was delayed)")
-    func minimizeIsImmediate() {
-        #expect(Resolver.endsGesture(.minimize))
+    @Test("Minimize waits for a possible second swipe down; full screen ends at once")
+    func minimizeWaitsForFollowUp() {
+        #expect(!Resolver.endsGesture(.minimize))
+        #expect(Resolver.waitsForFollowUp(.minimize))
         #expect(Resolver.endsGesture(.toggleFullScreen))
         #expect(!Resolver.endsGesture(.layout(.maximize)))
         var s = SwipeSession(origin: nil, threshold: 40)
         s.feed(dx: 0, dy: 60)
-        #expect(s.endsOnLift)
+        #expect(!s.endsOnLift)
     }
 
     @Test func dockActions() {
@@ -279,11 +293,11 @@ struct SwipeSessionTests {
         screen.feed(dx: 60, dy: 0)
         #expect(screen.outcome == .moveScreen(.right))
 
-        var menu = SwipeSession(mode: .menubar, threshold: 40)
+        var menu = SwipeSession(mode: .menubar(secondary: false), threshold: 40)
         menu.feed(dx: 0, dy: 60)
-        #expect(menu.outcome == .minimizeAll)
+        #expect(menu.outcome == .minimizeAll(allScreens: false))
         menu.feed(dx: 0, dy: -60)
-        #expect(menu.outcome == .unminimizeAll)
+        #expect(menu.outcome == .unminimizeAll(allScreens: false))
 
         var dock = SwipeSession(mode: .dock(secondary: false), threshold: 40)
         dock.feed(dx: 0, dy: -60)

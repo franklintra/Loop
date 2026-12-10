@@ -129,8 +129,10 @@ final class WindowManager {
         guard let win, let f = win.frame else { return nil }
         let area = workArea(for: f)
         switch outcome {
-        case .none, .minimizeAll, .unminimizeAll, .moveSpace: return nil
+        case .none, .minimizeAll, .unminimizeAll, .moveSpace, .close, .quitApp: return nil
         case .toggleFullScreen: return Screens.fullArea(Screens.screen(for: f))
+        case .fullScreenOnScreen(let d):
+            return Screens.neighbor(of: Screens.screen(for: f), d).map(Screens.fullArea)
         case .layoutOnScreen(let l, let d):
             guard let target = Screens.neighbor(of: Screens.screen(for: f), d) else { return nil }
             return l.rect(in: Screens.workArea(target), gap: Prefs.gap)
@@ -447,6 +449,21 @@ final class WindowManager {
         switch outcome {
         case .none, .minimizeAll, .unminimizeAll:
             return
+        case .close:
+            close(win)
+            return
+        case .quitApp:
+            quitApp(win)
+            return
+        case .fullScreenOnScreen(let d):
+            guard Screens.neighbor(of: Screens.screen(for: f), d) != nil else { NSSound.beep(); return }
+            apply(.moveScreen(d), to: win)
+            // Let the window settle on the other screen before it goes full screen there.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                guard let self, !self.isFullScreen(win) else { return }
+                self.toggleFullScreen(win)
+            }
+            return
         case .layout(let l):
             if state(of: win) == nil { rememberFrame(f, for: win) }
             let target = l.rect(in: workArea(for: f), gap: Prefs.gap)
@@ -523,15 +540,16 @@ final class WindowManager {
         Prefs.countGesture()
     }
 
-    /// Minimizes every window on `screen` (menu bar swipe down).
-    func minimizeAll(on screen: NSScreen) { bulk(on: screen, minimize: true) }
+    /// Minimizes every window on `screen`, or on every screen (menu bar swipe down).
+    func minimizeAll(on screen: NSScreen?) { bulk(on: screen, minimize: true) }
 
-    /// Restores every minimized window that belongs to `screen` (menu bar swipe up).
-    func unminimizeAll(on screen: NSScreen) { bulk(on: screen, minimize: false) }
+    /// Restores every minimized window that belongs to `screen`, or all of them (menu bar swipe up).
+    func unminimizeAll(on screen: NSScreen?) { bulk(on: screen, minimize: false) }
 
-    private func bulk(on screen: NSScreen, minimize: Bool) {
+    private func bulk(on screen: NSScreen?, minimize: Bool) {
         let screens = NSScreen.screens.map(Screens.fullArea)
-        guard let index = NSScreen.screens.firstIndex(of: screen) else { return }
+        let index = screen.flatMap { NSScreen.screens.firstIndex(of: $0) }
+        guard screen == nil || index != nil else { return }
         let excluded = Prefs.excludedApps
         let apps = NSWorkspace.shared.runningApplications.filter {
             $0.activationPolicy == .regular && $0.processIdentifier != ownPID
@@ -542,7 +560,7 @@ final class WindowManager {
             for pid in apps {
                 for win in AXUIElementCreateApplication(pid).windows {
                     guard win.subrole == "AXStandardWindow", let f = win.frame,
-                          Geometry.bestIndex(for: f, in: screens) == index else { continue }
+                          index == nil || Geometry.bestIndex(for: f, in: screens) == index else { continue }
                     let isMin = win.bool("AXMinimized") ?? false
                     if minimize, !isMin { win.set("AXMinimized", kCFBooleanTrue) }
                     if !minimize, isMin { win.set("AXMinimized", kCFBooleanFalse) }

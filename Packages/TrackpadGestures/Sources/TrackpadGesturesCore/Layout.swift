@@ -43,6 +43,10 @@ public enum Layout: Hashable, Sendable {
     case bottomLeftSixth, bottomCenterSixth, bottomRightSixth
     /// col and row are 0...2.
     case ninth(col: Int, row: Int)
+    /// A block of several cells in a `columns` × `rows` grid that no named
+    /// case covers: Swish's two-ninths and four-ninths (3 × 3) and the upper
+    /// or lower half of a two-thirds column (3 × 2). Build it with `Layout.block`.
+    case cells(col: Int, row: Int, width: Int, height: Int, columns: Int, rows: Int)
     case maximize, almostMaximize
 
     public static let allCases: [Layout] = [
@@ -53,6 +57,52 @@ public enum Layout: Hashable, Sendable {
         .bottomLeftSixth, .bottomCenterSixth, .bottomRightSixth,
         .maximize, .almostMaximize,
     ] + (0..<3).flatMap { row in (0..<3).map { col in Layout.ninth(col: col, row: row) } }
+        + Layout.multiCellBlocks
+
+    /// Every `.cells` layout: in 3 × 3, blocks of 1 × 2, 2 × 1 and 2 × 2
+    /// ninths; in 3 × 2, the halves of the two-thirds columns.
+    static let multiCellBlocks: [Layout] = {
+        var out: [Layout] = []
+        for (w, h) in [(1, 2), (2, 1), (2, 2)] {
+            for row in 0...(3 - h) { for col in 0...(3 - w) {
+                out.append(.cells(col: col, row: row, width: w, height: h, columns: 3, rows: 3))
+            } }
+        }
+        for row in 0..<2 { for col in 0..<2 {
+            out.append(.cells(col: col, row: row, width: 2, height: 1, columns: 3, rows: 2))
+        } }
+        return out
+    }()
+
+    /// The layout covering `width` × `height` cells from (`col`, `row`) in a
+    /// `columns` × `rows` grid, using the named case when one exists.
+    public static func block(col: Int, row: Int, width: Int, height: Int, columns: Int, rows: Int) -> Layout {
+        let w = max(1, min(width, columns)), h = max(1, min(height, rows))
+        let c = max(0, min(col, columns - w)), r = max(0, min(row, rows - h))
+        if w == columns, h == rows { return .maximize }
+        if columns == 3 {
+            if h == rows {
+                if w == 1 { return third(c) }
+                return c == 0 ? .leftTwoThirds : .rightTwoThirds
+            }
+            if rows == 2, w == 1 { return r == 0 ? topSixth(c) : bottomSixth(c) }
+            if rows == 3, w == 1, h == 1 { return .ninth(col: c, row: r) }
+        }
+        if columns == 2, rows == 2 {
+            switch (c, r, w, h) {
+            case (0, 0, 1, 2): return .leftHalf
+            case (1, 0, 1, 2): return .rightHalf
+            case (0, 0, 2, 1): return .topHalf
+            case (0, 1, 2, 1): return .bottomHalf
+            case (0, 0, 1, 1): return .topLeft
+            case (1, 0, 1, 1): return .topRight
+            case (0, 1, 1, 1): return .bottomLeft
+            default: return .bottomRight
+            }
+        }
+        if columns == 1, w == 1, rows == 2 { return r == 0 ? .topHalf : .bottomHalf }
+        return .cells(col: c, row: r, width: w, height: h, columns: columns, rows: rows)
+    }
 
     public var unit: CGRect {
         let t: CGFloat = 1.0 / 3.0
@@ -77,6 +127,9 @@ public enum Layout: Hashable, Sendable {
         case .bottomCenterSixth: return CGRect(x: t, y: 0.5, width: t, height: 0.5)
         case .bottomRightSixth: return CGRect(x: 2 * t, y: 0.5, width: t, height: 0.5)
         case .ninth(let c, let r): return CGRect(x: CGFloat(c) * t, y: CGFloat(r) * t, width: t, height: t)
+        case .cells(let c, let r, let w, let h, let cols, let rows):
+            let cw = 1 / CGFloat(max(1, cols)), rh = 1 / CGFloat(max(1, rows))
+            return CGRect(x: CGFloat(c) * cw, y: CGFloat(r) * rh, width: CGFloat(w) * cw, height: CGFloat(h) * rh)
         case .maximize: return CGRect(x: 0, y: 0, width: 1, height: 1)
         case .almostMaximize: return CGRect(x: 0.04, y: 0.04, width: 0.92, height: 0.92)
         }
@@ -123,6 +176,18 @@ public enum Layout: Hashable, Sendable {
         case .ninth(let c, let r):
             let cols = ["Left", "Center", "Right"], rows = ["Top", "Middle", "Bottom"]
             return "\(rows[r]) \(cols[c]) Ninth"
+        case .cells(let c, let r, let w, let h, _, let rows):
+            let colName = w == 1 ? ["Left", "Center", "Right"][min(c, 2)] : (c == 0 ? "Left" : "Right")
+            let rowName: String
+            if rows == 2 { rowName = r == 0 ? "Top" : "Bottom" }
+            else if h == 1 { rowName = ["Top", "Middle", "Bottom"][min(r, 2)] }
+            else { rowName = r == 0 ? "Top" : "Bottom" }
+            if rows == 2 { return "\(rowName) \(colName) Two Thirds" }
+            switch (w, h) {
+            case (2, 2): return "\(rowName) \(colName) Four Ninths"
+            case (1, 2): return "\(rowName) \(colName) Two Ninths, Tall"
+            default: return "\(rowName) \(colName) Two Ninths, Wide"
+            }
         case .maximize: return "Maximize"
         case .almostMaximize: return "Almost Maximize"
         }
@@ -135,6 +200,7 @@ public enum Layout: Hashable, Sendable {
         case .centerThird, .topCenterSixth, .bottomCenterSixth: return 1
         case .rightThird, .topRightSixth, .bottomRightSixth: return 2
         case .ninth(let c, _): return c
+        case .cells(let c, _, 1, _, 3, _): return c
         default: return nil
         }
     }
@@ -151,9 +217,14 @@ public enum Outcome: Equatable, Sendable {
     case minimize
     case restore
     case moveScreen(Direction)
-    case minimizeAll
-    case unminimizeAll
+    /// Menu bar: minimize / restore the windows on this screen, or on all screens.
+    case minimizeAll(allScreens: Bool)
+    case unminimizeAll(allScreens: Bool)
     case toggleFullScreen
+    /// Move to the screen in `direction`, then enter full screen there.
+    case fullScreenOnScreen(Direction)
+    case close
+    case quitApp
     /// Snap to `layout` on the neighbouring screen in `direction`.
     case layoutOnScreen(Layout, Direction)
     /// Move the window to the Mission Control space on the left or right.
@@ -166,9 +237,12 @@ public enum Outcome: Equatable, Sendable {
         case .minimize: return "Minimize"
         case .restore: return "Restore"
         case .moveScreen(let d): return "Move to \(d.rawValue.capitalized) Screen"
-        case .minimizeAll: return "Minimize All Windows"
-        case .unminimizeAll: return "Restore Minimized Windows"
+        case .minimizeAll(let all): return all ? "Minimize All Windows, All Screens" : "Minimize All Windows"
+        case .unminimizeAll(let all): return all ? "Restore All Windows, All Screens" : "Restore Minimized Windows"
         case .toggleFullScreen: return "Full Screen"
+        case .fullScreenOnScreen(let d): return "Full Screen, \(d.rawValue.capitalized) Screen"
+        case .close: return "Close Window"
+        case .quitApp: return "Quit App"
         case .layoutOnScreen(let l, let d): return "\(l.title), \(d.rawValue.capitalized) Screen"
         case .moveSpace(let d): return d == .left ? "Move to Left Space" : "Move to Right Space"
         }
@@ -278,6 +352,13 @@ public enum Grammar {
             case .left: return c > 0 ? .layout(.ninth(col: c - 1, row: r)) : .none
             case .right: return c < 2 ? .layout(.ninth(col: c + 1, row: r)) : .none
             }
+
+        // Multi-cell blocks (two- and four-ninths): a step shrinks the block to
+        // its single cell on that side.
+        case (.cells(let c, let r, let w, let h, let cols, let rows), _):
+            let col = step == .right ? c + w - 1 : c
+            let row = step == .down ? r + h - 1 : r
+            return .layout(Layout.block(col: col, row: row, width: 1, height: 1, columns: cols, rows: rows))
 
         // Maximized: down always minimizes (it never shrinks the window first).
         case (.maximize, .up): return .layout(.almostMaximize)

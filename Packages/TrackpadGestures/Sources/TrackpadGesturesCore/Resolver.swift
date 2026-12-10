@@ -30,15 +30,23 @@ public struct GestureContext: Sendable {
 
 /// Resolves a whole title-bar gesture, i.e. every swipe made since the gesture
 /// began (several strokes made in quick succession count as one gesture), into
-/// what should happen. This follows Swish's documented behaviour:
+/// what should happen. This follows Swish's own help texts:
 ///
 /// * Every gesture starts fresh: a swipe up maximizes even if the window is a half.
-/// * Swipe left/right: halves (2×2) or thirds (3×2, 3×3).
-/// * Horizontal and vertical in one gesture, in either order: a quarter, sixth or ninth.
-/// * Swipe up once: fill the desktop. Twice: top half (or the upper sixth of a third).
-/// * Swipe down: minimize, immediately. Hold, then swipe down: bottom half (or the
-///   lower sixth of a third).
-/// * Tap and hold, then swipe up: full screen. In thirds modes, hold + sideways: middle third.
+/// * "Swipe horizontally to snap to the left or right half of the screen."
+/// * "Swipe horizontally and vertically to snap to a quarter. Both orders work."
+/// * "Swipe up once to fill the entire desktop area."
+/// * "Double-swipe vertically to snap to the top or bottom half of the screen."
+/// * "Swipe down once to minimize a window." A swipe down therefore waits for
+///   the follow-up window before it minimizes (see `StrokeSequence`).
+/// * "Pinch out or tap, hold and swipe up to enter or exit fullscreen mode."
+///   "In fullscreen mode, tap and hold before swiping down."
+/// * 3 × 2 (secondary modifier): "Swipe horizontally to switch between thirds and
+///   two-thirds. Tap and hold to access the middle third directly. In addition,
+///   swipe vertically to access the upper and lower halves of those thirds."
+/// * 3 × 3 (tertiary modifier): "Swipe to access ninths, two-ninths and
+///   four-ninths in a 3 × 3 grid." A second swipe along an axis spans two cells
+///   on that axis, as a second sideways swipe gives two thirds in 3 × 2.
 public enum Resolver {
     public static func resolve(_ steps: [Direction], _ ctx: GestureContext) -> Outcome {
         guard let last = steps.last else { return .none }
@@ -74,16 +82,31 @@ public enum Resolver {
 
         case (let h?, let v?):
             let middleRow = verticals.contains(.up) && verticals.contains(.down)
-            return corner(h, v, middleRow: middleRow, middle: bothSides || ctx.hold, ctx)
+            return corner(h, v, hCount: hCount, vCount: vCount, middleRow: middleRow,
+                          middle: bothSides || ctx.hold, ctx)
         }
     }
 
-    /// Minimizing ends the gesture at once (no waiting for a follow-up stroke),
-    /// so swipe down feels instant.
+    /// Outcomes that end the gesture at once: no follow-up stroke can change them.
     public static func endsGesture(_ outcome: Outcome) -> Bool {
         switch outcome {
-        case .minimize, .toggleFullScreen, .moveSpace: return true
-        default: return false
+        case .toggleFullScreen, .moveSpace, .quitApp, .fullScreenOnScreen,
+             .minimizeAll(allScreens: true), .unminimizeAll(allScreens: true):
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Outcomes that can't be undone and that a second, identical swipe turns
+    /// into something else (down once minimizes, down twice snaps the bottom
+    /// half). They wait for the follow-up window to close before they happen.
+    public static func waitsForFollowUp(_ outcome: Outcome) -> Bool {
+        switch outcome {
+        case .minimize, .close, .minimizeAll(allScreens: false), .unminimizeAll(allScreens: false):
+            return true
+        default:
+            return false
         }
     }
 
@@ -96,13 +119,19 @@ public enum Resolver {
                 if ctx.hold { return .toggleFullScreen }
                 return .layout(ctx.upFillsAlmost ? .almostMaximize : .maximize)
             }
-            if ctx.grid != .halves, let c = column { return .layout(Layout.topSixth(c)) }
-            return .layout(.topHalf)
+            switch (ctx.grid, column) {
+            case (.thirds, let c?): return .layout(Layout.topSixth(c))
+            case (.ninths, let c?): return .layout(.ninth(col: c, row: 0))
+            default: return .layout(.topHalf)
+            }
         } else {
-            // Hold (or a second swipe in the same stroke sequence) for the bottom half.
+            // Hold, or a second swipe down, for the bottom half.
             guard ctx.hold || count >= 2 else { return .minimize }
-            if ctx.grid != .halves, let c = column { return .layout(Layout.bottomSixth(c)) }
-            return .layout(.bottomHalf)
+            switch (ctx.grid, column) {
+            case (.thirds, let c?): return .layout(Layout.bottomSixth(c))
+            case (.ninths, let c?): return .layout(.ninth(col: c, row: 2))
+            default: return .layout(.bottomHalf)
+            }
         }
     }
 
@@ -128,19 +157,24 @@ public enum Resolver {
         }
     }
 
-    private static func corner(_ h: Direction, _ v: Direction, middleRow: Bool, middle: Bool, _ ctx: GestureContext) -> Outcome {
+    private static func corner(_ h: Direction, _ v: Direction, hCount: Int, vCount: Int, middleRow: Bool,
+                               middle: Bool, _ ctx: GestureContext) -> Outcome {
         let left = h == .left, top = v == .up
+        // Columns: one third, two thirds after a second sideways swipe, or the
+        // middle third (both sides, or tap and hold).
+        let width = middle ? 1 : (hCount >= 2 ? 2 : 1)
+        let col = middle ? 1 : (left ? 0 : 3 - width)
         switch ctx.grid {
         case .halves:
             return .layout(top ? (left ? .topLeft : .topRight) : (left ? .bottomLeft : .bottomRight))
         case .thirds:
-            let c = middle ? 1 : (left ? 0 : 2)
-            return .layout(top ? Layout.topSixth(c) : Layout.bottomSixth(c))
+            return .layout(Layout.block(col: col, row: top ? 0 : 1, width: width, height: 1, columns: 3, rows: 2))
         case .ninths:
-            let c = middle ? 1 : (left ? 0 : 2)
-            // One vertical swipe: top / bottom row. Up and down in the same
-            // gesture: the middle row.
-            return .layout(.ninth(col: c, row: middleRow ? 1 : (top ? 0 : 2)))
+            // Rows: the top or bottom row, two rows after a second vertical
+            // swipe, or the middle row (up and down in the same gesture).
+            let height = middleRow ? 1 : (vCount >= 2 ? 2 : 1)
+            let row = middleRow ? 1 : (top ? 0 : 3 - height)
+            return .layout(Layout.block(col: col, row: row, width: width, height: height, columns: 3, rows: 3))
         }
     }
 }

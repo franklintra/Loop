@@ -51,7 +51,7 @@ struct TrackpadConfigurationView: View {
             }
 
             LuminareSection("Snapping") {
-                LuminarePickerMenu("Grid", selection: $grid, items: Self.grids) { item in
+                LuminarePickerMenu("Grid without modifier", selection: $grid, items: Self.grids) { item in
                     Text(Self.gridTitle(item))
                 }
                 LuminareToggle("Swipe up fills almost the whole screen", isOn: $upFillsAlmost)
@@ -78,8 +78,8 @@ struct TrackpadConfigurationView: View {
             }
 
             LuminareSection("Feedback") {
-                LuminareToggle("Show preview", isOn: $showPreview)
-                LuminareToggle("Show tooltip", isOn: $showTooltip)
+                LuminareToggle("Live preview (full size)", isOn: $showPreview)
+                LuminareToggle("Show tooltip at the pointer", isOn: $showTooltip)
                 if showTooltip {
                     LuminareSlider(
                         "Tooltip size",
@@ -142,23 +142,34 @@ struct TrackpadConfigurationView: View {
 
     private static let guide: [(gesture: String, action: String)] = [
         ("Title bar: swipe ← / →", "Left / right half, again: next screen"),
-        ("Title bar: sideways + up or down", "Quarter"),
+        ("Title bar: sideways + up or down", "Quarter (both orders)"),
         ("Title bar: swipe ↑", "Fill the screen"),
         ("Title bar: swipe ↑ twice", "Top half"),
-        ("Title bar: swipe ↓", "Minimize"),
+        ("Title bar: swipe ↓", "Minimize (after 0.3 s)"),
+        ("Title bar: swipe ↓ twice", "Bottom half"),
+        ("Twice = lift and swipe again within 0.3 s,", "or pause until the tick, then go on"),
+        ("Title bar: ⇧ + swipe ← / →", "Thirds; twice: two thirds"),
+        ("Title bar: ⇧ + sideways + up or down", "Sixths"),
+        ("Title bar: ⇧⌥ + sideways + up or down", "Ninths; a second swipe on an axis: two or four ninths"),
+        ("⇧ or ⇧⌥: hold, then swipe, or ← and →", "Middle column"),
+        ("⇧⌥: ↑ and ↓ in one gesture", "Middle row"),
         ("Title bar: hold, then swipe ↓", "Bottom half"),
         ("Title bar: hold, then swipe ↑", "Enter or exit full screen"),
         ("Title bar: hold, then swipe ← / →", "Move to the next space"),
         ("Title bar: ⌥ + swipe ← / →", "Move to the next space"),
-        ("Title bar: ⌥ + swipe ↑ / ↓", "Top / bottom half"),
-        ("Title bar: ⌃ + swipe", "Move to the screen in that direction"),
-        ("Title bar: pinch in / ⌥ pinch in", "Close window / quit app"),
+        ("Title bar: ⌥ + swipe ↑", "Enter or exit full screen"),
+        ("Title bar: ⌥ + swipe ↓ / twice", "Close window / quit app"),
+        ("Title bar: ⌘ (or ⌃) + swipe", "Move to the screen in that direction"),
+        ("Title bar: pinch in / twice", "Close window / quit app"),
         ("Title bar: pinch out", "Enter or exit full screen"),
-        ("Title bar: double tap", "Unsnap or center"),
+        ("Title bar: pinch out twice (2 screens)", "Full screen on the other screen"),
+        ("Title bar: double tap / ⌥ double tap", "Unsnap or center / hide app"),
         ("Dock icon: swipe ↑ / ↓", "Restore / minimize a window (⇧: all)"),
         ("Dock icon: swipe ← / →", "Switch between the app's windows"),
-        ("Dock icon: pinch in / out", "Quit / new window"),
+        ("Dock icon: pinch in / twice", "Quit / minimize all windows"),
+        ("Dock icon: pinch out / twice", "New window / restore all windows"),
         ("Dock icon: double tap", "Hide the app (⇧: other apps)"),
-        ("Menu bar: swipe ↓ / ↑", "Minimize / restore all windows on that screen")
+        ("Menu bar: swipe ↓ / ↑", "Minimize / restore all windows on that screen"),
+        ("Menu bar: swipe twice or ⇧", "The same on all screens")
     ]
 }

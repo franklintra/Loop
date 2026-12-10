@@ -6,14 +6,17 @@ import TrackpadGesturesCore
 /// Intercepts trackpad scroll / pinch / smart-zoom events through a CGEventTap.
 /// Gestures that start over a window's title bar, a Dock icon or the menu bar
 /// are swallowed (the app underneath never sees them) and turned into actions.
+/// The tap's mask holds only scroll, magnify and smart-magnify events: key
+/// events never pass through it.
 private let dragLog = Logger(subsystem: "com.franklintra.loop.trackpad", category: "drag")
 private func logDrag(_ message: String) { dragLog.log("\(message, privacy: .public)") }
 
 final class GestureEngine {
     private let wm: WindowManager
-    /// Created on first use, so an idle Swoosh owns no extra windows.
-    lazy var overlay = Overlay()
-    lazy var hud = GestureHUD()
+    /// Created on first use, so an idle engine owns no extra windows.
+    /// Swish's live tooltip (full-size preview) and its pointer tooltip.
+    lazy var overlay = LivePreview()
+    lazy var hud = SwishTooltip()
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
 
@@ -38,35 +41,38 @@ final class GestureEngine {
         case dock(NSRunningApplication)
 
         var window: AXUIElement? { if case .window(let w) = self { return w } else { return nil } }
-        var glyph: OriginGlyph {
-            switch self {
-            case .window: return .titlebar
-            case .menubar: return .menubar
-            case .dock: return .dock
-            }
-        }
     }
 
     private struct Gesture {
         let target: Target
-        var session: SwipeSession
+        var seq: StrokeSequence
         let anchor: CGPoint
-        var strokeActive = true
-        /// What has already been applied (window gestures act on each lift and
-        /// re-resolve if a follow-up stroke arrives).
-        var applied: Outcome = .none
+        /// Resting too long cancelled it; its scrolls are swallowed until the lift.
+        var cancelled = false
+        var session: SwipeSession { seq.session }
+        var strokeActive: Bool { seq.strokeActive }
     }
 
-    /// How long after lifting the fingers a new stroke still belongs to the
-    /// same gesture (double swipes, "both orders" quarters across strokes).
-    private let followUpWindow: TimeInterval = 0.35
+    /// Swish's decision window: a new stroke that starts this soon after the
+    /// lift continues the gesture (down twice = bottom half, not minimize).
+    private let followUpWindow: TimeInterval = StrokeSequence.defaultFollowUp
     /// Fingers resting this long before moving count as "tap and hold".
     private let holdDuration: TimeInterval = 0.3
+    /// Fingers resting this long mid-swipe: the next movement may repeat the
+    /// same direction (Swish: pause until you feel the haptic feedback).
+    private let restDuration: TimeInterval = 0.2
+    /// Fingers resting this long mid-swipe cancel the gesture (Swish default 0.8 s).
+    private let cancelDuration: TimeInterval = 0.8
 
     private var gesture: Gesture?
     private var finalizeWork: DispatchWorkItem?
+    private var restWork: DispatchWorkItem?
     private var mayBegin: (time: TimeInterval, point: CGPoint)?
-    private var pinch: (target: Target, total: CGFloat, label: String)?
+    private var pinch: (target: Target, total: CGFloat, shown: TooltipContent?, flags: CGEventFlags)?
+    /// Pinch repeats per target (pinch in twice = quit).
+    private struct PinchKey: Equatable { let kind: PinchRules.Kind; let target: String }
+    private var pinchRepeats = RepeatSequence<PinchKey, () -> Void>()
+    private var pinchWork: DispatchWorkItem?
     private var swallowMomentum = false
     /// The window most recently acted on keeps receiving gestures (even away
     /// from its title bar) for a moment while the pointer stays put.
@@ -228,6 +234,9 @@ final class GestureEngine {
 
     private func reset() {
         finalizeWork?.cancel()
+        restWork?.cancel()
+        pinchWork?.cancel()
+        pinchRepeats = RepeatSequence()
         gesture = nil; pinch = nil; chained = nil
         overlay.hide(); hud.hide()
     }
@@ -239,7 +248,7 @@ final class GestureEngine {
         switch rawType {
         case EventType.tapDisabledByTimeout, EventType.tapDisabledByUserInput:
             // Whatever was in flight is lost; don't leave stale UI behind.
-            if gesture?.strokeActive == true { gesture = nil; overlay.hide(); hud.hide() }
+            if gesture?.strokeActive == true { restWork?.cancel(); gesture = nil; overlay.hide(); hud.hide() }
             pinch = nil
             if AXIsProcessTrusted() {
                 if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
@@ -323,15 +332,14 @@ final class GestureEngine {
             defer { mayBegin = nil }
             return begin(event)
         case Phase.changed:
-            guard gesture?.strokeActive == true else { return false }
-            accumulate(event)
+            guard let g = gesture, g.strokeActive else { return false }
+            if !g.cancelled { accumulate(event) }
             return true
         case Phase.ended, Phase.cancelled:
-            guard var g = gesture, g.strokeActive else { return false }
-            g.strokeActive = false
-            gesture = g
+            guard let g = gesture, g.strokeActive else { return false }
+            restWork?.cancel()
             swallowMomentum = true
-            if phase == Phase.ended { strokeEnded(at: event.location) } else { cancelGesture() }
+            if phase == Phase.ended, !g.cancelled { strokeEnded(at: event.location) } else { cancelGesture() }
             return true
         default:
             return gesture?.strokeActive == true
@@ -340,16 +348,15 @@ final class GestureEngine {
 
     private func begin(_ event: CGEvent) -> Bool {
         let point = event.location
-        // A follow-up stroke of the gesture that just ended.
+        // A follow-up stroke of the gesture that just ended (inside the decision window).
         if var g = gesture {
-            if !g.strokeActive, hypot(point.x - g.anchor.x, point.y - g.anchor.y) <= 40 {
+            if g.strokeActive { return true }
+            if hypot(point.x - g.anchor.x, point.y - g.anchor.y) <= 40, g.seq.continues(at: now) {
                 finalizeWork?.cancel()
-                g.session.beginStroke()
-                g.strokeActive = true
                 gesture = g
+                armRest()
                 return true
             }
-            if g.strokeActive { return true }
             finalize()
         }
         guard pinch == nil else { return false }
@@ -357,98 +364,143 @@ final class GestureEngine {
         let hold = mayBegin.map { now - $0.time >= holdDuration && hypot($0.point.x - point.x, $0.point.y - point.y) < 30 } ?? false
         guard let target = target(at: point, hold: hold) else { return false }
 
+        let role = ModifierRole(flags: event.flags.rawValue)
         let threshold = Prefs.sensitivity
         let session: SwipeSession
         switch target {
         case .window(let win):
-            if event.flags.contains(.maskControl) {
+            let fullScreen = wm.isFullScreen(win)
+            if role == .screen {
                 session = SwipeSession(mode: .screenMove, threshold: threshold)
-            } else if Prefs.spaceGestures, event.flags.contains(.maskAlternate), !wm.isFullScreen(win) {
-                // General modifier (⌥): sideways moves the window to the next space.
-                session = SwipeSession(mode: .generalModifier, threshold: threshold)
+            } else if role == .general, !fullScreen {
+                // General modifier (⌥): spaces, full screen, close, quit.
+                session = SwipeSession(mode: .generalModifier, context: GestureContext(hold: hold), threshold: threshold)
             } else {
-                let ctx = GestureContext(origin: wm.state(of: win), grid: Prefs.grid,
+                // No modifier: 2 × 2. Secondary (⇧): 3 × 2. Tertiary (⇧⌥): 3 × 3.
+                let ctx = GestureContext(origin: wm.state(of: win), grid: role.grid(base: Prefs.grid),
                                          upFillsAlmost: Prefs.upFillsAlmost, hold: hold,
-                                         isFullScreen: wm.isFullScreen(win), screens: wm.screenDirections(for: win),
+                                         isFullScreen: fullScreen, screens: wm.screenDirections(for: win),
                                          holdMovesSpace: Prefs.spaceGestures)
                 session = SwipeSession(mode: .window, context: ctx, threshold: threshold)
             }
         case .dock:
             session = SwipeSession(mode: .dock(secondary: event.flags.contains(.maskShift)), threshold: threshold)
         case .menubar:
-            session = SwipeSession(mode: .menubar, threshold: threshold)
+            session = SwipeSession(mode: .menubar(secondary: role == .secondary), threshold: threshold)
         }
-        gesture = Gesture(target: target, session: session, anchor: point)
+        gesture = Gesture(target: target, seq: StrokeSequence(session: session, followUp: followUpWindow), anchor: point)
+        armRest()
         if hold { haptic() }
         return true
     }
 
     private func accumulate(_ event: CGEvent) {
         guard var g = gesture, let ns = NSEvent(cgEvent: event) else { return }
+        // A grid modifier pressed after the swipe began still counts.
+        if case .window = g.session.mode {
+            let role = ModifierRole(flags: event.flags.rawValue)
+            if role == .secondary || role == .tertiary { g.seq.session.context.grid = role.grid(base: Prefs.grid) }
+        }
         // Normalise so +x = fingers right, +y = fingers down, whatever the
         // natural-scrolling setting.
         let sign: CGFloat = ns.isDirectionInvertedFromDevice ? 1 : -1
-        let step = g.session.feed(dx: ns.scrollingDeltaX * sign, dy: ns.scrollingDeltaY * sign)
+        let dx = ns.scrollingDeltaX * sign, dy = ns.scrollingDeltaY * sign
+        let step = g.seq.feed(dx: dx, dy: dy)
         gesture = g
+        if dx != 0 || dy != 0 { armRest() }
         if step != nil {
             haptic()
             showFeedback(for: g, at: event.location)
         }
     }
 
-    /// Preview overlay + tooltip for the gesture so far.
-    private func showFeedback(for g: Gesture, at point: CGPoint) {
-        var glyphs: [GestureGlyph] = g.session.context.hold ? [.hold] : []
-        glyphs += g.session.steps.map { .swipe($0) }
+    /// While the fingers are down: after a short rest the next movement may
+    /// repeat the same direction (with a haptic tick, as in Swish); after a
+    /// long rest the gesture is cancelled.
+    private func armRest() {
+        restWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.rested() }
+        restWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + restDuration, execute: work)
+    }
 
+    private func rested() {
+        guard var g = gesture, g.strokeActive, !g.cancelled, !g.session.steps.isEmpty else { return }
+        g.seq.rest()
+        gesture = g
+        haptic()
+        let work = DispatchWorkItem { [weak self] in self?.restedTooLong() }
+        restWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + cancelDuration - restDuration, execute: work)
+    }
+
+    private func restedTooLong() {
+        guard var g = gesture, g.strokeActive, !g.cancelled else { return }
+        g.cancelled = true
+        gesture = g
+        overlay.hide()
+        hud.hide()
+    }
+
+    /// Live preview + tooltip for the gesture so far.
+    private func showFeedback(for g: Gesture, at point: CGPoint) {
         switch g.target {
         case .window(let win):
             let outcome = g.session.outcome
-            var title = outcome.title
-            if case .moveScreen = outcome, wm.previewFrame(outcome, for: win) == nil { title = "No Screen There" }
-            hud.show(origin: .titlebar, gestures: glyphs, action: ActionGlyph(outcome), title: title, at: point)
-            if let frame = wm.previewFrame(outcome, for: win) { overlay.show(frame, title: "") } else { overlay.hide() }
-        case .menubar(let screen):
-            let outcome = g.session.outcome
-            hud.show(origin: .menubar, gestures: glyphs, action: ActionGlyph(outcome), title: outcome.title, at: point)
-            if outcome != .none { overlay.show(Screens.visibleArea(screen), title: "") }
-        case .dock(let app):
-            let action = g.session.dockAction
-            let name = app.localizedName.map { " · \($0)" } ?? ""
-            hud.show(origin: .dock, gestures: glyphs, action: ActionGlyph(action), title: action.title + name, at: point)
+            if let c = TooltipContent(outcome, isFullScreen: wm.isFullScreen(win)) { hud.show(c, at: point) } else { hud.hide() }
+            if outcome != .minimize, let frame = wm.previewFrame(outcome, for: win) {
+                overlay.show(frame, from: win.frame)
+            } else {
+                overlay.hide()
+            }
+        case .menubar:
+            if let c = TooltipContent(g.session.outcome) { hud.show(c, at: point) } else { hud.hide() }
+        case .dock:
+            if let c = TooltipContent(g.session.dockAction) { hud.show(c, at: point) } else { hud.hide() }
         }
     }
 
     private func strokeEnded(at point: CGPoint) {
         guard var g = gesture else { return }
-        switch g.target {
-        case .window(let win):
-            let outcome = g.session.outcome
-            if g.session.endsOnLift {
-                // Minimize / full screen: act now and end the gesture, no waiting.
-                finalize()
-                return
-            }
-            if outcome != .none, outcome != g.applied {
-                overlay.hide()
-                wm.apply(outcome, to: win)
-                g.applied = outcome
-                gesture = g
-            } else {
-                overlay.hide()
-            }
-            scheduleFinalize()
-        case .dock(let app):
-            let action = g.session.dockAction
-            if let win = wm.perform(action, on: app) { chain(win, at: point) }
+        if case .dock(let app) = g.target {
+            _ = g.seq.lift(at: now)
+            gesture = g
+            if let win = wm.perform(g.session.dockAction, on: app) { chain(win, at: point) }
             finalize()
+            return
+        }
+        let effect = g.seq.lift(at: now)
+        gesture = g
+        overlay.hide()
+        switch effect {
+        case .finish(let o):
+            perform(o, on: g.target)
+            finalize()
+        case .apply(let o):
+            hud.hide()
+            perform(o, on: g.target)
+            scheduleFinalize()
+        case .pending(let o):
+            // Minimize, close: nothing happens until the decision window closes;
+            // the tooltip stays up until then.
+            if o == .none { hud.hide() }
+            scheduleFinalize()
+        }
+    }
+
+    private func perform(_ outcome: Outcome, on target: Target) {
+        switch target {
+        case .window(let win):
+            if case .moveSpace = outcome, !Prefs.spaceGestures { return }
+            wm.apply(outcome, to: win)
         case .menubar(let screen):
-            switch g.session.outcome {
-            case .minimizeAll: wm.minimizeAll(on: screen)
-            case .unminimizeAll: wm.unminimizeAll(on: screen)
+            switch outcome {
+            case .minimizeAll(let all): wm.minimizeAll(on: all ? nil : screen)
+            case .unminimizeAll(let all): wm.unminimizeAll(on: all ? nil : screen)
             default: break
             }
-            finalize()
+        case .dock:
+            break
         }
     }
 
@@ -459,25 +511,27 @@ final class GestureEngine {
         DispatchQueue.main.asyncAfter(deadline: .now() + followUpWindow, execute: work)
     }
 
-    /// Ends the gesture: applies anything still pending and arms chaining.
+    /// Ends the gesture: performs anything still pending and arms chaining.
     private func finalize() {
         finalizeWork?.cancel()
         finalizeWork = nil
-        guard let g = gesture else { return }
+        restWork?.cancel()
+        guard var g = gesture else { return }
         gesture = nil
         overlay.hide()
         hud.hide()
+        guard !g.strokeActive else { return }
+        if let o = g.seq.expire() { perform(o, on: g.target) }
         guard case .window(let win) = g.target else { return }
-        let outcome = g.session.outcome
-        if outcome != .none, outcome != g.applied { wm.apply(outcome, to: win) }
-        switch outcome {
-        case .minimize, .toggleFullScreen, .moveSpace, .none: chained = nil
+        switch g.session.outcome {
+        case .minimize, .close, .quitApp, .toggleFullScreen, .fullScreenOnScreen, .moveSpace, .none: chained = nil
         default: chain(win, at: g.anchor)
         }
     }
 
     private func cancelGesture() {
         finalizeWork?.cancel()
+        restWork?.cancel()
         gesture = nil
         overlay.hide()
         hud.hide()
@@ -485,71 +539,92 @@ final class GestureEngine {
 
     // MARK: Pinch
 
+    private let pinchThreshold: CGFloat = 0.25
+
+    private func pinchKind(_ total: CGFloat) -> PinchRules.Kind? {
+        total <= -pinchThreshold ? .inward : (total >= pinchThreshold ? .outward : nil)
+    }
+
+    private func targetID(_ t: Target) -> String {
+        switch t {
+        case .window(let w): return "w\(CFHash(w))"
+        case .dock(let app): return "d\(app.processIdentifier)"
+        case .menubar: return "m"
+        }
+    }
+
+    /// What a pinch of `kind`, the `count`-th in a row, does on `target`.
+    private func pinchRule(_ target: Target, _ kind: PinchRules.Kind, _ count: Int, flags: CGEventFlags)
+        -> (content: TooltipContent?, action: () -> Void, waits: Bool)? {
+        switch target {
+        case .window(let win):
+            let role = ModifierRole(flags: flags.rawValue)
+            let dirs = wm.screenDirections(for: win)
+            let full = wm.isFullScreen(win)
+            let r = PinchRules.window(kind, count: count, general: role == .general, screenModifier: role == .screen,
+                                      otherScreen: dirs.count == 1 ? dirs.first : nil, isFullScreen: full)
+            return (TooltipContent(r.action, isFullScreen: full), { [weak self] in
+                self?.wm.apply(r.action, to: win)
+                self?.chained = nil
+            }, r.waits)
+        case .dock(let app):
+            let r = PinchRules.dock(kind, count: count)
+            return (TooltipContent(r.action), { [weak self] in _ = self?.wm.perform(r.action, on: app) }, r.waits)
+        case .menubar:
+            return nil
+        }
+    }
+
     private func handleMagnify(_ event: CGEvent) -> Bool {
         guard let ns = NSEvent(cgEvent: event) else { return false }
         if ns.phase.contains(.began) {
             guard gesture?.strokeActive != true, let t = target(at: event.location, hold: true) else { return false }
             if case .menubar = t { return false }
             if gesture != nil { finalize() }
-            pinch = (t, 0, "")
+            pinchWork?.cancel()
+            for action in pinchRepeats.begin(at: now) { action() }
+            pinch = (t, 0, nil, event.flags)
             return true
         }
         guard var p = pinch else { return false }
         if ns.phase.contains(.changed) {
             p.total += ns.magnification
-            let (label, action) = pinchResult(p.target, p.total, flags: event.flags)
-            if label != p.label {
-                p.label = label
-                if label.isEmpty {
-                    hud.hide(); overlay.hide()
-                } else {
+            var content: TooltipContent?
+            if let kind = pinchKind(p.total) {
+                // A repeat of the pinch still waiting counts as the second one.
+                let key = PinchKey(kind: kind, target: targetID(p.target))
+                let count = pinchRepeats.kind == key && pinchRepeats.pending != nil ? pinchRepeats.count + 1 : 1
+                content = pinchRule(p.target, kind, count, flags: p.flags)?.content
+            }
+            if content != p.shown {
+                p.shown = content
+                if let content {
                     haptic()
-                    hud.show(origin: p.target.glyph, gestures: [p.total < 0 ? .pinchIn : .pinchOut],
-                             action: action, title: label, at: event.location)
-                    if let f = p.target.window?.frame { overlay.show(f, title: "") }
+                    hud.show(content, at: event.location)
+                } else {
+                    hud.hide()
                 }
             }
             pinch = p
         } else if ns.phase.contains(.ended) || ns.phase.contains(.cancelled) {
             pinch = nil
-            overlay.hide()
             hud.hide()
-            guard ns.phase.contains(.ended) else { return true }
-            let inward = p.total <= -pinchThreshold, outward = p.total >= pinchThreshold
-            guard inward || outward else { return true }
-            switch p.target {
-            case .window(let win):
-                if inward {
-                    if event.flags.contains(.maskAlternate) { wm.quitApp(win) } else { wm.close(win) }
-                } else {
-                    wm.toggleFullScreen(win)
+            let kind = ns.phase.contains(.ended) ? pinchKind(p.total) : nil
+            let key = kind.map { PinchKey(kind: $0, target: targetID(p.target)) }
+            let actions = pinchRepeats.end(key, at: now) { [self] k, n in
+                pinchRule(p.target, k.kind, n, flags: p.flags).map { ($0.action, $0.waits) }
+            }
+            for action in actions { action() }
+            if let d = pinchRepeats.deadline, pinchRepeats.pending != nil {
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self, let action = self.pinchRepeats.expire(at: self.now) else { return }
+                    action()
                 }
-                chained = nil
-            case .dock(let app):
-                wm.perform(inward ? .quit : .newWindow, on: app)
-            case .menubar:
-                break
+                pinchWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + max(0, d - now), execute: work)
             }
         }
         return true
-    }
-
-    private let pinchThreshold: CGFloat = 0.25
-
-    private func pinchResult(_ t: Target, _ total: CGFloat, flags: CGEventFlags) -> (String, ActionGlyph?) {
-        let inward = total <= -pinchThreshold, outward = total >= pinchThreshold
-        switch t {
-        case .window(let win):
-            if inward { return flags.contains(.maskAlternate) ? ("Quit App", .quit) : ("Close Window", .close) }
-            if outward { return (wm.isFullScreen(win) ? "Exit Full Screen" : "Enter Full Screen", .fullScreen) }
-        case .dock(let app):
-            let name = app.localizedName.map { " · \($0)" } ?? ""
-            if inward { return ("Quit App" + name, .quit) }
-            if outward { return ("New Window" + name, .newWindow) }
-        case .menubar:
-            break
-        }
-        return ("", nil)
     }
 
     // MARK: Double tap (Smart Zoom)
@@ -559,9 +634,14 @@ final class GestureEngine {
         let point = event.location
         if let win = wm.titlebarWindow(at: point) {
             haptic()
-            let snapped = wm.state(of: win) != nil
-            hud.show(origin: .titlebar, gestures: [.doubleTap], action: snapped ? .restore : .center,
-                     title: snapped ? "Unsnap" : "Center", at: point, hideAfter: 0.7)
+            // Swish: "Double tap with the general modifier to hide all windows of an application."
+            if ModifierRole(flags: event.flags.rawValue) == .general, let pid = win.pid,
+               let app = NSRunningApplication(processIdentifier: pid) {
+                hud.show(.badge(.hide), at: point, hideAfter: 0.7)
+                wm.perform(.hide(others: false), on: app)
+                return true
+            }
+            hud.show(.badge(.center), at: point, hideAfter: 0.7)
             wm.unsnapOrCenter(win)
             chain(win, at: point)
             return true
@@ -569,7 +649,7 @@ final class GestureEngine {
         if Prefs.dockGestures, let app = wm.dockApp(at: point) {
             haptic()
             let action = DockAction.hide(others: event.flags.contains(.maskShift))
-            hud.show(origin: .dock, gestures: [.doubleTap], action: .hide, title: action.title, at: point, hideAfter: 0.7)
+            hud.show(.badge(.hide), at: point, hideAfter: 0.7)
             wm.perform(action, on: app)
             return true
         }
@@ -583,15 +663,16 @@ final class GestureEngine {
         guard Prefs.enabled, let win = wm.frontmostWindow() else { NSSound.beep(); return }
         let outcome = moveScreen ? .moveScreen(dir) : Grammar.next(from: wm.state(of: win), step: dir, grid: Prefs.grid)
         guard outcome != .none else { return }
-        if let f = wm.previewFrame(outcome, for: win), outcome != .minimize { overlay.flash(f, title: "") }
-        hud.show(origin: .keyboard, gestures: [.swipe(dir)], action: ActionGlyph(outcome), title: outcome.title,
-                 at: NSEvent.mouseLocation.quartz, hideAfter: 0.7)
+        if outcome != .minimize, let f = wm.previewFrame(outcome, for: win) { overlay.flash(f, from: win.frame) }
+        if let c = TooltipContent(outcome, isFullScreen: wm.isFullScreen(win)) {
+            hud.show(c, at: NSEvent.mouseLocation.quartz, hideAfter: 0.7)
+        }
         wm.apply(outcome, to: win)
     }
 
     func keyboardCenter() {
         guard Prefs.enabled, let win = wm.frontmostWindow() else { NSSound.beep(); return }
-        hud.show(origin: .keyboard, gestures: [], action: .center, title: "Center", at: NSEvent.mouseLocation.quartz, hideAfter: 0.7)
+        hud.show(.badge(.center), at: NSEvent.mouseLocation.quartz, hideAfter: 0.7)
         wm.unsnapOrCenter(win)
     }
 
