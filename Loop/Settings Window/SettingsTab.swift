@@ -18,6 +18,7 @@ enum SettingsTab: @MainActor LuminareTabItem, CaseIterable {
     case radialMenu
     case preview
 
+    case trackpad
     case behavior
     case keybinds
     case gestures
@@ -40,6 +41,8 @@ enum SettingsTab: @MainActor LuminareTabItem, CaseIterable {
             Color(#colorLiteral(red: 0.851, green: 0.663, blue: 0.310, alpha: 1))
         case .preview:
             Color(#colorLiteral(red: 0.2705882353, green: 0.662745098, blue: 0.9019607843, alpha: 1))
+        case .trackpad:
+            Color(#colorLiteral(red: 0.2784313725, green: 0.5490196078, blue: 0.9294117647, alpha: 1))
         case .behavior:
             Color(#colorLiteral(red: 0.463, green: 0.722, blue: 0.278, alpha: 1))
         case .keybinds:
@@ -61,6 +64,7 @@ enum SettingsTab: @MainActor LuminareTabItem, CaseIterable {
         case .accentColor: .init(localized: "Settings tab: Accent Color", defaultValue: "Accent Color")
         case .radialMenu: .init(localized: "Settings tab: Radial Menu", defaultValue: "Radial Menu")
         case .preview: .init(localized: "Settings tab: Preview", defaultValue: "Preview")
+        case .trackpad: .init(localized: "Settings tab: Trackpad", defaultValue: "Trackpad")
         case .behavior: .init(localized: "Settings tab: Behavior", defaultValue: "Behavior")
         case .keybinds: .init(localized: "Settings tab: Keybindings", defaultValue: "Keybinds")
         case .gestures: .init(localized: "Settings tab: Gestures", defaultValue: "Gestures")
@@ -76,6 +80,7 @@ enum SettingsTab: @MainActor LuminareTabItem, CaseIterable {
         case .accentColor: Image(systemName: "paintbrush.pointed.fill")
         case .radialMenu: Image(.loop)
         case .preview: Image(systemName: "inset.filled.center.rectangle")
+        case .trackpad: Image(systemName: "rectangle.and.hand.point.up.left.fill")
         case .behavior: Image(systemName: "gearshape.fill")
         case .keybinds: Image(systemName: "keyboard.fill")
         case .gestures: Image(systemName: "hand.draw.fill")
@@ -98,6 +103,7 @@ enum SettingsTab: @MainActor LuminareTabItem, CaseIterable {
         case .accentColor: AccentColorConfigurationView()
         case .radialMenu: RadialMenuConfigurationView()
         case .preview: PreviewConfigurationView()
+        case .trackpad: TrackpadConfigurationView()
         case .behavior: BehaviorConfigurationView()
         case .keybinds: KeybindsConfigurationView()
         case .gestures: GesturesConfigurationView()
@@ -108,7 +114,7 @@ enum SettingsTab: @MainActor LuminareTabItem, CaseIterable {
     }
 
     static let themingTabs: [Self] = [.icon, .accentColor, .radialMenu, .preview]
-    static let settingsTabs: [Self] = [.behavior, .keybinds, .gestures]
+    static let settingsTabs: [Self] = [.trackpad, .behavior, .keybinds, .gestures]
     static let loopTabs: [Self] = [.advanced, .excludedApps, .about]
 }
 

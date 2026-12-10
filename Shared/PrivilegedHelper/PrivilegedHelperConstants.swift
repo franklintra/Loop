@@ -10,8 +10,8 @@ import Foundation
 enum PrivilegedHelperConstants {
     static let helperExecutableName = "LoopPrivilegedHelper"
     static let serviceName = "com.MrKai77.Loop.PrivilegedHelperJob"
-    static let appBundleIdentifier = "com.MrKai77.Loop"
-    static let authorizedClientRequirement = "identifier \"com.MrKai77.Loop\" and anchor apple generic and certificate leaf[subject.OU] = \"5F967GYF84\""
+    static let appBundleIdentifier = "com.franklintra.loop"
+    static let authorizedClientRequirement = "identifier \"com.franklintra.loop\" and anchor apple generic and certificate leaf[subject.OU] = \"5F967GYF84\""
 
     /// What the helper checks before linking `loop-cli` into the user's path as root
     static let commandLineToolRequirement = "identifier \"loop-cli\" and anchor apple generic and certificate leaf[subject.OU] = \"5F967GYF84\""

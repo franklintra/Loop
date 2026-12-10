@@ -12,7 +12,7 @@ import Scribe
 final class LoopDockTilePlugin: NSObject, NSDockTilePlugIn {
     private var dockTile: NSDockTile?
     private var notificationObserver: Any?
-    private let appBundleID = "com.MrKai77.Loop"
+    private let appBundleID = "com.franklintra.loop"
     private let notificationName = Notification.Name("com.MrKai77.Loop.iconChanged")
     private lazy var appDefaults = UserDefaults(suiteName: appBundleID)
 
