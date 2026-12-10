@@ -178,7 +178,7 @@ struct AboutConfigurationView: View {
     var body: some View {
         LuminareForm {
             iconHeader
-            updateSection
+            // This build never checks for updates, so no update button.
             communitySection
             creditsSection
         }
@@ -286,7 +286,7 @@ struct AboutConfigurationView: View {
     private var communitySection: some View {
         LuminareSection {
             Text(
-                "Share feedback on our GitHub page, where you can let us know about any bugs, suggest features, or share other ideas. If Loop has improved your workflow, you can also donate :)"
+                "Share feedback on our GitHub page, where you can let us know about any bugs, suggest features, or share other ideas."
             )
             .padding(8)
 
@@ -297,10 +297,6 @@ struct AboutConfigurationView: View {
 
                 Button("Join Discord") {
                     openURL(URL(string: "https://discord.gg/2CZ2N6PKjq")!)
-                }
-
-                Button("Donate") {
-                    openURL(URL(string: "https://github.com/sponsors/MrKai77")!)
                 }
             }
             .luminareRoundingBehavior(bottom: true)
