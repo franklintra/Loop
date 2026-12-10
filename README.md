@@ -12,10 +12,15 @@
 > Changes from upstream:
 >
 > - **Title-bar trackpad gestures** (`Packages/TrackpadGestures`, ported from
->   [Swoosh](https://github.com/furniture3k/swoosh), MIT): two-finger swipes, pinches and
->   double taps on a window's title bar, a Dock icon or the menu bar snap halves, quarters,
->   thirds, maximize, minimize, close, full screen, move between screens and spaces, with a
->   live preview and tooltip. Settings › Trackpad.
+>   [Swoosh](https://github.com/furniture3k/swoosh), MIT, then aligned with Swish's own help
+>   texts): two-finger swipes, pinches and double taps on a window's title bar, a Dock icon or
+>   the menu bar. No modifier snaps halves and quarters; ⇧ snaps thirds and sixths, ⇧⌥ ninths,
+>   two-ninths and four-ninths; ⌥ is Swish's general modifier (spaces, full screen, close,
+>   quit) and ⌘ moves windows between screens. Double gestures work as in Swish: swipe down
+>   once minimizes after a 0.3 s decision window, twice snaps the bottom half; pinch in twice
+>   quits. Feedback copies Swish: a tooltip at the pointer (a miniature screen with the target
+>   in blue, or a traffic-light badge) and a full-size translucent live preview.
+>   Settings › Trackpad.
 > - **Input safety:** the gesture engine's only active event tap covers scroll and magnify
 >   events and never key events; it consumes scrolls only for a gesture that started on a
 >   title bar, the Dock or the menu bar, and re-enables itself after a tap timeout.
