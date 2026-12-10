@@ -22,8 +22,8 @@ enum SwishColor {
 /// What Swish's tooltip shows at the pointer.
 enum TooltipContent: Equatable {
     /// A miniature screen with the target area filled in blue (unit rect,
-    /// top-left origin).
-    case snap(CGRect)
+    /// top-left origin), divided into the gesture's grid.
+    case snap(CGRect, columns: Int, rows: Int)
     /// A round badge for a window or app action.
     case badge(Badge)
     /// An arrow: screens, spaces, cycling windows.
@@ -33,10 +33,21 @@ enum TooltipContent: Equatable {
         case minimize, unminimize, close, quit, enterFullScreen, exitFullScreen, center, hide, newWindow
     }
 
-    init?(_ outcome: Outcome, isFullScreen: Bool = false) {
+    init?(_ outcome: Outcome, grid: Grid = .halves, isFullScreen: Bool = false) {
         switch outcome {
         case .none: return nil
-        case .layout(let l), .layoutOnScreen(let l, _): self = .snap(l.unit)
+        case .layout(let l), .layoutOnScreen(let l, _):
+            // Thirds, sixths and ninths are drawn on their own grid, whatever
+            // grid the gesture started in; full-screen layouts on the gesture's.
+            let dims: (columns: Int, rows: Int)
+            switch l {
+            case .ninth: dims = (3, 3)
+            case .cells(_, _, _, _, let c, let r): dims = (c, r)
+            case .topLeftSixth, .topCenterSixth, .topRightSixth,
+                 .bottomLeftSixth, .bottomCenterSixth, .bottomRightSixth: dims = (3, 2)
+            default: dims = grid.dimensions
+            }
+            self = .snap(l.unit, columns: dims.columns, rows: dims.rows)
         case .moveScreen(let d), .moveSpace(let d): self = .arrow(d)
         case .minimize, .minimizeAll: self = .badge(.minimize)
         case .unminimizeAll: self = .badge(.unminimize)
@@ -71,6 +82,7 @@ final class SwishTooltip {
     private let root = CALayer()
     private let bezel = CALayer()
     private let cell = CALayer()
+    private let lines = CAShapeLayer()
     private let glyph = CAShapeLayer()
     private var visible = false
     private var content: TooltipContent?
@@ -106,7 +118,12 @@ final class SwishTooltip {
         shadowHost.addSublayer(bezel)
         root.addSublayer(shadowHost)
         bezel.addSublayer(cell)
+        bezel.addSublayer(lines)
         bezel.addSublayer(glyph)
+        lines.lineWidth = 1
+        lines.fillColor = nil
+        // Dividers switch at once; only the blue cell glides.
+        lines.actions = ["path": NSNull(), "strokeColor": NSNull()]
         glyph.lineCap = .round
         glyph.lineJoin = .round
     }
@@ -183,10 +200,12 @@ final class SwishTooltip {
         glyph.fillColor = nil
         glyph.strokeColor = nil
         glyph.frame = CGRect(origin: .zero, size: size)
+        lines.frame = CGRect(origin: .zero, size: size)
+        lines.path = nil
         bezel.borderColor = NSColor.white.withAlphaComponent(dark ? 0.12 : 0.35).cgColor
 
         switch content {
-        case .snap(let unit):
+        case .snap(let unit, let columns, let rows):
             bezel.cornerRadius = s * 0.25
             bezel.backgroundColor = SwishColor.inactive.cgColor
             cell.isHidden = false
@@ -194,6 +213,22 @@ final class SwishTooltip {
             // Unit rects are top-left based; layers here are bottom-left based.
             cell.frame = CGRect(x: unit.minX * size.width, y: (1 - unit.maxY) * size.height,
                                 width: unit.width * size.width, height: unit.height * size.height)
+            // Thirds, sixths and ninths: faint cell dividers so the 3 × 2 or
+            // 3 × 3 grid is readable (2 × 2 stays plain, as in Swish).
+            if columns > 2 || rows > 2 {
+                lines.strokeColor = (dark ? NSColor.white.withAlphaComponent(0.16)
+                                          : NSColor.black.withAlphaComponent(0.14)).cgColor
+                lines.path = path { m in
+                    for c in 1..<max(1, columns) {
+                        let x = (size.width * CGFloat(c) / CGFloat(columns)).rounded() + 0.5
+                        m.move(to: CGPoint(x: x, y: 0)); m.addLine(to: CGPoint(x: x, y: size.height))
+                    }
+                    for r in 1..<max(1, rows) {
+                        let y = (size.height * CGFloat(r) / CGFloat(rows)).rounded() + 0.5
+                        m.move(to: CGPoint(x: 0, y: y)); m.addLine(to: CGPoint(x: size.width, y: y))
+                    }
+                }
+            }
         case .arrow(let d):
             bezel.cornerRadius = s * 0.25
             bezel.backgroundColor = SwishColor.inactive.cgColor
@@ -309,7 +344,9 @@ final class SwishTooltip {
 final class LivePreview {
     private let window: NSWindow
     private let blur = NSVisualEffectView()
-    private let tint = CALayer()
+    /// A view (not a bare sublayer) so it resizes with every frame step of
+    /// the glide, from a small window up to the whole screen.
+    private let tint = NSView()
     private var visible = false
 
     init() {
@@ -333,8 +370,9 @@ final class LivePreview {
         blur.layer?.borderWidth = 1
         blur.alphaValue = 0.9
         blur.autoresizingMask = [.width, .height]
-        tint.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-        blur.layer?.addSublayer(tint)
+        tint.wantsLayer = true
+        tint.autoresizingMask = [.width, .height]
+        blur.addSubview(tint)
         window.contentView = blur
     }
 
@@ -342,7 +380,7 @@ final class LivePreview {
     /// window's current frame, where the preview starts on its first step.
     func show(_ target: CGRect, from: CGRect?) {
         guard Prefs.showPreview else { return }
-        tint.backgroundColor = SwishColor.accent.withAlphaComponent(0.22).cgColor
+        tint.layer?.backgroundColor = SwishColor.accent.withAlphaComponent(0.22).cgColor
         blur.layer?.borderColor = SwishColor.accent.withAlphaComponent(0.55).cgColor
         let frame = Screens.flip(target)
         if visible {

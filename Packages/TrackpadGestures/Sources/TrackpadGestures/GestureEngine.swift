@@ -49,6 +49,11 @@ final class GestureEngine {
         let anchor: CGPoint
         /// Resting too long cancelled it; its scrolls are swallowed until the lift.
         var cancelled = false
+        /// Strongest grid modifier seen so far (⇧ 3 × 2, ⇧⌥ 3 × 3).
+        var gridRole: ModifierRole = .none
+        /// Title-bar context, kept so a gesture begun with ⌥ alone can become a
+        /// ⇧⌥ snapping gesture when ⇧ lands a moment later.
+        var windowContext: GestureContext?
         var session: SwipeSession { seq.session }
         var strokeActive: Bool { seq.strokeActive }
     }
@@ -367,28 +372,33 @@ final class GestureEngine {
         let role = ModifierRole(flags: event.flags.rawValue)
         let threshold = Prefs.sensitivity
         let session: SwipeSession
+        var windowContext: GestureContext?
         switch target {
         case .window(let win):
             let fullScreen = wm.isFullScreen(win)
             if role == .screen {
                 session = SwipeSession(mode: .screenMove, threshold: threshold)
-            } else if role == .general, !fullScreen {
-                // General modifier (⌥): spaces, full screen, close, quit.
-                session = SwipeSession(mode: .generalModifier, context: GestureContext(hold: hold), threshold: threshold)
             } else {
                 // No modifier: 2 × 2. Secondary (⇧): 3 × 2. Tertiary (⇧⌥): 3 × 3.
                 let ctx = GestureContext(origin: wm.state(of: win), grid: role.grid(base: Prefs.grid),
                                          upFillsAlmost: Prefs.upFillsAlmost, hold: hold,
                                          isFullScreen: fullScreen, screens: wm.screenDirections(for: win),
                                          holdMovesSpace: Prefs.spaceGestures)
-                session = SwipeSession(mode: .window, context: ctx, threshold: threshold)
+                windowContext = ctx
+                if role == .general, !fullScreen {
+                    // General modifier (⌥): spaces, full screen, close, quit.
+                    session = SwipeSession(mode: .generalModifier, context: GestureContext(hold: hold), threshold: threshold)
+                } else {
+                    session = SwipeSession(mode: .window, context: ctx, threshold: threshold)
+                }
             }
         case .dock:
             session = SwipeSession(mode: .dock(secondary: event.flags.contains(.maskShift)), threshold: threshold)
         case .menubar:
             session = SwipeSession(mode: .menubar(secondary: role == .secondary), threshold: threshold)
         }
-        gesture = Gesture(target: target, seq: StrokeSequence(session: session, followUp: followUpWindow), anchor: point)
+        gesture = Gesture(target: target, seq: StrokeSequence(session: session, followUp: followUpWindow), anchor: point,
+                          gridRole: role.gridRank > 0 ? role : .none, windowContext: windowContext)
         armRest()
         if hold { haptic() }
         return true
@@ -396,10 +406,24 @@ final class GestureEngine {
 
     private func accumulate(_ event: CGEvent) {
         guard var g = gesture, let ns = NSEvent(cgEvent: event) else { return }
-        // A grid modifier pressed after the swipe began still counts.
-        if case .window = g.session.mode {
-            let role = ModifierRole(flags: event.flags.rawValue)
-            if role == .secondary || role == .tertiary { g.seq.session.context.grid = role.grid(base: Prefs.grid) }
+        // ⇧ and ⇧⌥ rarely land on the exact same event as the start of the
+        // swipe. Every scroll event carries the modifier flags, so the grid is
+        // re-read on each one and only ever upgraded; when that changes the
+        // outcome, the tooltip and live preview are redrawn at once, so they
+        // never show the 2 × 2 (or 3 × 2) target while the lift snaps a ninth.
+        let role = ModifierRole(flags: event.flags.rawValue)
+        var regridded = false
+        if role.gridRank > g.gridRole.gridRank {
+            g.gridRole = role
+            let grid = role.grid(base: Prefs.grid)
+            if g.session.mode == .generalModifier, g.session.steps.isEmpty, var ctx = g.windowContext {
+                // Begun with ⌥ alone, but it is ⇧⌥: a snapping gesture after all.
+                ctx.grid = grid
+                g.seq = StrokeSequence(session: SwipeSession(mode: .window, context: ctx, threshold: g.session.threshold),
+                                       followUp: followUpWindow)
+            } else {
+                regridded = g.seq.setGrid(grid)
+            }
         }
         // Normalise so +x = fingers right, +y = fingers down, whatever the
         // natural-scrolling setting.
@@ -408,10 +432,8 @@ final class GestureEngine {
         let step = g.seq.feed(dx: dx, dy: dy)
         gesture = g
         if dx != 0 || dy != 0 { armRest() }
-        if step != nil {
-            haptic()
-            showFeedback(for: g, at: event.location)
-        }
+        if step != nil { haptic() }
+        if step != nil || regridded { showFeedback(for: g, at: event.location) }
     }
 
     /// While the fingers are down: after a short rest the next movement may
@@ -447,7 +469,11 @@ final class GestureEngine {
         switch g.target {
         case .window(let win):
             let outcome = g.session.outcome
-            if let c = TooltipContent(outcome, isFullScreen: wm.isFullScreen(win)) { hud.show(c, at: point) } else { hud.hide() }
+            if let c = TooltipContent(outcome, grid: g.session.context.grid, isFullScreen: wm.isFullScreen(win)) {
+                hud.show(c, at: point)
+            } else {
+                hud.hide()
+            }
             if outcome != .minimize, let frame = wm.previewFrame(outcome, for: win) {
                 overlay.show(frame, from: win.frame)
             } else {
@@ -664,7 +690,7 @@ final class GestureEngine {
         let outcome = moveScreen ? .moveScreen(dir) : Grammar.next(from: wm.state(of: win), step: dir, grid: Prefs.grid)
         guard outcome != .none else { return }
         if outcome != .minimize, let f = wm.previewFrame(outcome, for: win) { overlay.flash(f, from: win.frame) }
-        if let c = TooltipContent(outcome, isFullScreen: wm.isFullScreen(win)) {
+        if let c = TooltipContent(outcome, grid: Prefs.grid, isFullScreen: wm.isFullScreen(win)) {
             hud.show(c, at: NSEvent.mouseLocation.quartz, hideAfter: 0.7)
         }
         wm.apply(outcome, to: win)

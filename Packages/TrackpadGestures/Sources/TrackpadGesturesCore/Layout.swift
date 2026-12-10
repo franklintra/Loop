@@ -24,6 +24,15 @@ public enum Grid: String, CaseIterable, Sendable {
         }
     }
 
+    /// Columns and rows of the grid, for the tooltip's miniature screen.
+    public var dimensions: (columns: Int, rows: Int) {
+        switch self {
+        case .halves: return (2, 2)
+        case .thirds: return (3, 2)
+        case .ninths: return (3, 3)
+        }
+    }
+
     public var title: String {
         switch self {
         case .halves: return "2 × 2"
@@ -229,6 +238,14 @@ public enum Outcome: Equatable, Sendable {
     case layoutOnScreen(Layout, Direction)
     /// Move the window to the Mission Control space on the left or right.
     case moveSpace(Direction)
+
+    /// The snap position this outcome puts the window in, if it is one.
+    public var layout: Layout? {
+        switch self {
+        case .layout(let l), .layoutOnScreen(let l, _): return l
+        default: return nil
+        }
+    }
 
     public var title: String {
         switch self {

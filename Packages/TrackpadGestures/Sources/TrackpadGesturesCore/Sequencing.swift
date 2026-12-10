@@ -40,6 +40,20 @@ public struct StrokeSequence {
         return session.feed(dx: dx, dy: dy)
     }
 
+    /// Switches the grid mid-gesture (a grid modifier pressed after the swipe
+    /// began). Returns true when that changes the outcome, so the tooltip and
+    /// live preview must be redrawn even though no new step registered.
+    @discardableResult
+    public mutating func setGrid(_ grid: Grid) -> Bool {
+        guard session.mode == .window, session.context.grid != grid else { return false }
+        let before = session.outcome
+        session.context.grid = grid
+        return session.outcome != before
+    }
+
+    /// Where the live preview goes for the gesture so far (nil: no preview).
+    public var previewLayout: Layout? { session.outcome.layout }
+
     /// Fingers rested mid-stroke (see `SwipeSession.rest`).
     public mutating func rest() { session.rest() }
 
@@ -199,6 +213,17 @@ public enum ModifierRole: Equatable, Sendable {
         case Self.option: self = .general
         case Self.command, Self.control: self = .screen
         default: self = .none
+        }
+    }
+
+    /// Grid modifiers only ever upgrade a gesture: ⇧⌥ outranks ⇧, which
+    /// outranks none, so letting go of ⌥ a moment before the fingers lift
+    /// does not drop a ninth back to a sixth.
+    public var gridRank: Int {
+        switch self {
+        case .tertiary: return 2
+        case .secondary: return 1
+        default: return 0
         }
     }
 

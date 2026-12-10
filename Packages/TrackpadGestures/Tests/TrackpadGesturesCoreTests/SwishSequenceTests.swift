@@ -303,3 +303,130 @@ struct PinchRepeatTests {
         #expect(PinchRules.dock(.outward, count: 2).action == .unminimize(all: true))
     }
 }
+
+/// What the engine draws per scroll event: the live preview (and the tooltip's
+/// blue cell) are redrawn whenever a step registers or the grid modifier
+/// changes the outcome. These tests replay that loop and record every frame.
+@Suite("Live preview frames per step (⇧ and ⇧⌥)")
+struct PreviewFrameTests {
+    private let area = CGRect(x: 0, y: 33, width: 1512, height: 912)
+    private let gap: CGFloat = 8
+
+    /// One scroll event: optional grid modifier flags, then a delta.
+    private enum Event { case flags(UInt64), swipe(Direction), lift(TimeInterval), stroke(TimeInterval) }
+
+    /// Replays events like `GestureEngine.accumulate` and returns the preview
+    /// rects drawn, plus the outcome applied at the last lift.
+    private func replay(_ events: [Event], startFlags: UInt64 = 0) -> (frames: [CGRect], applied: Outcome?) {
+        var role = ModifierRole(flags: startFlags)
+        var s = StrokeSequence(session: SwipeSession(mode: .window,
+                                                     context: GestureContext(grid: role.grid(base: .halves)),
+                                                     threshold: 40))
+        var gridRole: ModifierRole = role.gridRank > 0 ? role : .none
+        var frames: [CGRect] = []
+        var applied: Outcome?
+        func draw() { if let l = s.previewLayout { frames.append(l.rect(in: area, gap: gap)) } }
+        for e in events {
+            switch e {
+            case .flags(let f):
+                role = ModifierRole(flags: f)
+                if role.gridRank > gridRole.gridRank {
+                    gridRole = role
+                    if s.setGrid(role.grid(base: .halves)) { draw() }
+                }
+            case .swipe(let d):
+                var stepped = false
+                for _ in 0..<6 {
+                    let v: CGFloat = 10
+                    let r: Direction?
+                    switch d {
+                    case .left: r = s.feed(dx: -v, dy: 0)
+                    case .right: r = s.feed(dx: v, dy: 0)
+                    case .up: r = s.feed(dx: 0, dy: -v)
+                    case .down: r = s.feed(dx: 0, dy: v)
+                    }
+                    if r != nil { stepped = true }
+                }
+                if stepped { draw() }
+            case .lift(let t):
+                switch s.lift(at: t) {
+                case .apply(let o), .finish(let o): applied = o
+                case .pending: break
+                }
+            case .stroke(let t):
+                let c = s.continues(at: t)
+                #expect(c)
+            }
+        }
+        return (frames, applied)
+    }
+
+    private func r(_ l: Layout) -> CGRect { l.rect(in: area, gap: gap) }
+
+    @Test("⇧⌥ held from the start: third, then ninth, then two-ninths; the lift lands on the last frame")
+    func tertiaryFromStart() {
+        let ninths = ModifierRole.shift | ModifierRole.option
+        let (frames, applied) = replay([.swipe(.left), .swipe(.up), .lift(0), .stroke(0.1), .swipe(.up), .lift(0.3)],
+                                       startFlags: ninths)
+        #expect(frames == [r(.leftThird), r(.ninth(col: 0, row: 0)),
+                           r(.cells(col: 0, row: 0, width: 1, height: 2, columns: 3, rows: 3))])
+        #expect(applied.flatMap(\.layout).map(r) == frames.last)
+    }
+
+    @Test("⇧ lands first, ⌥ a moment later: the preview moves from the sixth to the ninth before the lift")
+    func optionArrivesLate() {
+        let (frames, applied) = replay([.swipe(.left), .swipe(.up), .flags(ModifierRole.shift | ModifierRole.option),
+                                        .lift(0)], startFlags: ModifierRole.shift)
+        #expect(frames == [r(.leftThird), r(.topLeftSixth), r(.ninth(col: 0, row: 0))])
+        #expect(applied == .layout(.ninth(col: 0, row: 0)))
+    }
+
+    @Test("⇧⌥ pressed after the last step (regression: preview kept the quarter, window snapped a ninth)")
+    func modifierAfterLastStep() {
+        let (frames, applied) = replay([.swipe(.right), .swipe(.down), .flags(ModifierRole.shift | ModifierRole.option),
+                                        .lift(0)])
+        #expect(frames == [r(.rightHalf), r(.bottomRight), r(.ninth(col: 2, row: 2))])
+        #expect(applied.flatMap(\.layout).map(r) == frames.last)
+    }
+
+    @Test("Letting go of ⌥ before the lift keeps the ninth")
+    func releaseKeepsGrid() {
+        let (frames, applied) = replay([.swipe(.left), .swipe(.down), .flags(ModifierRole.shift), .flags(0), .lift(0)],
+                                       startFlags: ModifierRole.shift | ModifierRole.option)
+        #expect(frames == [r(.leftThird), r(.ninth(col: 0, row: 2))])
+        #expect(applied == .layout(.ninth(col: 0, row: 2)))
+    }
+
+    @Test("⇧ path: same fix for thirds and sixths")
+    func secondaryLate() {
+        let (frames, applied) = replay([.swipe(.left), .flags(ModifierRole.shift), .swipe(.down), .lift(0)])
+        #expect(frames == [r(.leftHalf), r(.leftThird), r(.bottomLeftSixth)])
+        #expect(applied == .layout(.bottomLeftSixth))
+    }
+
+    @Test("Every ⇧⌥ preview frame is exactly a 3 × 3 grid block of the work area")
+    func framesOnGrid() {
+        let ninths = ModifierRole.shift | ModifierRole.option
+        let (frames, _) = replay([.swipe(.right), .swipe(.up), .swipe(.down), .lift(0), .stroke(0.1), .swipe(.right),
+                                  .lift(0.2)], startFlags: ninths)
+        #expect(frames.last == r(.cells(col: 1, row: 1, width: 2, height: 1, columns: 3, rows: 3)))
+        let usable = area.insetBy(dx: gap / 2, dy: gap / 2)
+        for f in frames {
+            let x = (f.minX - gap / 2 - usable.minX) / (usable.width / 3)
+            let y = (f.minY - gap / 2 - usable.minY) / (usable.height / 3)
+            #expect(abs(x - x.rounded()) < 0.01 && abs(y - y.rounded()) < 0.01, "\(f) off the 3 × 3 grid")
+        }
+    }
+
+    @Test("Grid ranks only upgrade; setGrid reports outcome changes only")
+    func ranks() {
+        #expect(ModifierRole.tertiary.gridRank > ModifierRole.secondary.gridRank)
+        #expect(ModifierRole.secondary.gridRank > ModifierRole.none.gridRank)
+        #expect(ModifierRole.general.gridRank == 0)
+        var s = StrokeSequence(session: SwipeSession(origin: nil, threshold: 40))
+        s.feed(dx: 0, dy: -60)
+        let changed = s.setGrid(.ninths)
+        #expect(!changed)   // swipe up fills the screen in every grid
+        #expect(Grid.ninths.dimensions == (3, 3) && Grid.thirds.dimensions == (3, 2))
+    }
+}
