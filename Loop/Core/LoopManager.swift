@@ -26,6 +26,7 @@ final class LoopManager {
 
     private var accessibilityCheckerTask: Task<(), Never>?
     private var gestureToggleTask: Task<(), Never>?
+    private var keyboardTriggerToggleTask: Task<(), Never>?
 
     /// Opening prepares resizeContext asynchronously. We track that setup separately
     /// so rapid trigger events cannot act on the previous/default context.
@@ -171,7 +172,9 @@ final class LoopManager {
                 }
 
                 if status {
-                    await keybindTrigger.start()
+                    if Defaults[.enableKeyboardTrigger] {
+                        await keybindTrigger.start()
+                    }
                     middleClickTrigger.start()
                     if Defaults[.enableGestures] {
                         multitouchTrigger.start()
@@ -180,6 +183,18 @@ final class LoopManager {
                     keybindTrigger.stop()
                     middleClickTrigger.stop()
                     multitouchTrigger.stop()
+                }
+            }
+        }
+
+        keyboardTriggerToggleTask = Task(priority: .userInitiated) { [weak self] in
+            for await enabled in Defaults.updates(.enableKeyboardTrigger, initial: false) {
+                guard let self, !Task.isCancelled else { break }
+
+                if enabled, AccessibilityManager.shared.isGranted {
+                    await keybindTrigger.start()
+                } else {
+                    keybindTrigger.stop()
                 }
             }
         }

@@ -45,7 +45,7 @@ extension Defaults.Keys {
     static let launchAtLogin = Key<Bool>("launchAtLogin", default: false)
     static let animationConfiguration = Key<AnimationConfiguration>("animationConfiguration", default: .snappy)
     static let windowSnapping = Key<Bool>("windowSnapping", default: false)
-    static let suppressMissionControlOnTopDrag = Key<Bool>("suppressMissionControlOnTopDrag", default: true)
+    static let suppressMissionControlOnTopDrag = Key<Bool>("suppressMissionControlOnTopDrag", default: false)
     static let restoreWindowFrameOnDrag = Key<Bool>("restoreWindowFrameOnDrag", default: false)
     static let enablePadding = Key<Bool>("enablePadding", default: false)
     static let padding = Key<PaddingConfiguration>("padding", default: .zero)
@@ -65,6 +65,9 @@ extension Defaults.Keys {
     static let triggerDelay = Key<Double>("triggerDelay", default: 0)
     static let doubleClickToTrigger = Key<Bool>("doubleClickToTrigger", default: false)
     static let middleClickTriggersLoop = Key<Bool>("middleClickTriggersLoop", default: false)
+    /// The trigger key and keybinds need an active event tap on key events.
+    /// Off by default, so Loop never sees a keystroke unless asked to.
+    static let enableKeyboardTrigger = Key<Bool>("enableKeyboardTrigger", default: false)
     static let enableTriggerDelayOnMiddleClick = Key<Bool>("enableTriggerDelayOnMiddleClick", default: false)
     static let cycleBackwardsOnShiftPressed = Key<Bool>("cycleBackwardsOnShiftPressed", default: true)
     static let keybinds = Key<[WindowAction]>("keybinds", default: WindowAction.defaultKeybinds)
@@ -157,7 +160,7 @@ extension Defaults.Keys {
 
     /// Disable automatic updates with `defaults write com.MrKai77.Loop updatesEnabled -bool false`
     /// Reset with `defaults delete com.MrKai77.Loop updatesEnabled`
-    static let updatesEnabled = Key<Bool>("updatesEnabled", default: true)
+    static let updatesEnabled = Key<Bool>("updatesEnabled", default: false)
 
     /// Trigger key timeout, defined in seconds. Automatically closes Loop if no action is taken within the specified time.
     /// When set to 0 (default: disabled), the feature is disabled and Loop stays open until manually closed.
@@ -174,7 +177,7 @@ extension Defaults.Keys {
     /// Whether to sync all Loop settings to iCloud.
     /// Adjust with `defaults write com.MrKai77.Loop enableiCloudSync -bool false`
     /// Reset with `defaults delete com.MrKai77.Loop enableiCloudSync`
-    static let enableiCloudSync = Key<Bool>("enableiCloudSync", default: true)
+    static let enableiCloudSync = Key<Bool>("enableiCloudSync", default: false)
 }
 
 // MARK: - Non-user-intended Settings

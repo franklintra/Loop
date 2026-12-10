@@ -29,6 +29,7 @@ struct KeybindsConfigurationView: View {
     @Default(.enableTriggerDelayOnMiddleClick) private var enableTriggerDelayOnMiddleClick
     @Default(.hideOnNoSelectionForKeybinds) private var hideOnNoSelectionForKeybinds
     @Default(.keybinds) private var keybinds
+    @Default(.enableKeyboardTrigger) private var enableKeyboardTrigger
 
     /// If the user has "enabled" the trigger delay.
     private var useTriggerDelay: Bool {
@@ -62,6 +63,8 @@ struct KeybindsConfigurationView: View {
 
     private var triggerKeySection: some View {
         LuminareSection(String(localized: "Trigger Key", comment: "Section header shown in settings")) {
+            // Off by default: the trigger key and keybinds need Loop to watch every keystroke.
+            LuminareToggle("Trigger key and keybinds", isOn: $enableKeyboardTrigger)
             TriggerKeycorder($triggerKey)
                 .environmentObject(model)
                 .luminareBorderedStates(.normal)

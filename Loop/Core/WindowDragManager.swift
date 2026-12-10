@@ -59,7 +59,7 @@ final class WindowDragManager {
         // macOS 15 added its own setting for this, which also covers fast drags that the cursor warp can't catch
         if #available(macOS 15, *) {
             missionControlSyncTask = Task {
-                for await suppress in Defaults.updates(.suppressMissionControlOnTopDrag) {
+                for await suppress in Defaults.updates(.suppressMissionControlOnTopDrag, initial: false) {
                     guard !Task.isCancelled else { return }
 
                     if SystemWindowManager.MissionControl.enteredByTopWindowDrag == suppress {
