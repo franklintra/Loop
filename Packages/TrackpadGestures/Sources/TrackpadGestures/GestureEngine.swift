@@ -85,7 +85,8 @@ final class GestureEngine {
     @discardableResult
     func start() -> Bool {
         if tap != nil { return true }
-        let mask: CGEventMask = (1 << EventType.scrollWheel) | (1 << EventType.magnify) | (1 << EventType.smartMagnify)
+        let mask = (CGEventMask(1) << CGEventMask(EventType.scrollWheel)) | (CGEventMask(1) << CGEventMask(EventType.magnify))
+            | (CGEventMask(1) << CGEventMask(EventType.smartMagnify))
         let callback: CGEventTapCallBack = { _, type, event, refcon in
             let engine = Unmanaged<GestureEngine>.fromOpaque(refcon!).takeUnretainedValue()
             return engine.handle(rawType: unsafeBitCast(type, to: UInt32.self), event: event)
