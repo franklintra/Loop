@@ -7,6 +7,23 @@
   <i>~ Compatible with macOS 13 and later. ~</i></p>
 </div>
 
+> [!IMPORTANT]
+> **This is a personal fork** (branch `franklin`, bundle id `com.franklintra.loop`).
+> Changes from upstream:
+>
+> - **Title-bar trackpad gestures** (`Packages/TrackpadGestures`, ported from
+>   [Swoosh](https://github.com/furniture3k/swoosh), MIT): two-finger swipes, pinches and
+>   double taps on a window's title bar, a Dock icon or the menu bar snap halves, quarters,
+>   thirds, maximize, minimize, close, full screen, move between screens and spaces, with a
+>   live preview and tooltip. Settings › Trackpad.
+> - **Input safety:** the gesture engine's only active event tap covers scroll and magnify
+>   events and never key events; it consumes scrolls only for a gesture that started on a
+>   title bar, the Dock or the menu bar, and re-enables itself after a tap timeout.
+>   Loop's own trigger key and keybinds (an active key tap) are off by default
+>   (Settings › Keybinds › "Trigger key and keybinds").
+> - **No network:** the updater, the privileged update helper, the donate link and iCloud
+>   settings sync are disabled. Loop's own multitouch gestures are off by default.
+
 Loop is a macOS app that simplifies window management for you. You can effortlessly choose your window direction using a radial menu triggered by a simple key press, and customize it according to your preferences with personalized colors and settings. You can easily move, resize, and arrange your windows with just a few clicks, saving you valuable time and energy.
 
 > [!NOTE]
