@@ -179,7 +179,9 @@ final class PrivilegedHelper: NSObject, PrivilegedHelperProtocol {
         case .loopManaged:
             try removeCommandLineToolLink(in: directory)
         case .occupied:
-            throw PrivilegedHelperError.commandLineToolOccupied(path: destinationURL.path)
+            // The user clicked Replace in Advanced settings
+            log.info("Replacing the item at \(destinationURL.path)")
+            try removeCommandLineToolLink(in: directory, allowingFile: true)
         }
 
         guard symlinkat(sourceURL.path, directory, PrivilegedHelperConstants.commandLineToolSymlinkName) == 0 else {
@@ -219,8 +221,9 @@ final class PrivilegedHelper: NSObject, PrivilegedHelperProtocol {
         return directory
     }
 
-    /// Checks it's still a link right before removing it, and only ever removes the link, never its target
-    private func removeCommandLineToolLink(in directory: Int32) throws {
+    /// Checks it's still a link right before removing it, and only ever removes the link, never its target.
+    /// `allowingFile` also removes a plain file, but never a folder.
+    private func removeCommandLineToolLink(in directory: Int32, allowingFile: Bool = false) throws {
         let name = PrivilegedHelperConstants.commandLineToolSymlinkName
         let path = PrivilegedHelperConstants.commandLineToolSymlinkURL.path
 
@@ -232,7 +235,8 @@ final class PrivilegedHelper: NSObject, PrivilegedHelperProtocol {
             return
         }
 
-        guard info.st_mode & S_IFMT == S_IFLNK else {
+        let type = info.st_mode & S_IFMT
+        guard type == S_IFLNK || (allowingFile && type == S_IFREG) else {
             throw PrivilegedHelperError.commandLineToolOccupied(path: path)
         }
 
@@ -252,7 +256,11 @@ final class PrivilegedHelper: NSObject, PrivilegedHelperProtocol {
     }
 
     private func validatedCommandLineToolSourceURL() throws -> URL {
-        let sourceURL = PrivilegedHelperConstants.commandLineToolURL(inBundle: context.clientBundleURL)
+        let bundleURL = LoopSupportPaths.canonical(context.clientBundleURL)
+        guard let declaredExecutableURL = Bundle(url: bundleURL)?.executableURL else {
+            throw PrivilegedHelperError.commandLineToolFailed(reason: "This copy of Loop doesn’t declare a main executable.")
+        }
+        let sourceURL = LoopSupportPaths.canonical(declaredExecutableURL)
 
         guard fileManager.fileExists(atPath: sourceURL.path) else {
             throw PrivilegedHelperError.commandLineToolFailed(
@@ -267,7 +275,7 @@ final class PrivilegedHelper: NSObject, PrivilegedHelperProtocol {
         }
 
         // `sudo loop` runs whatever the link points at as root, so only link the tool Loop ships
-        guard isSignedCommandLineTool(at: sourceURL) else {
+        guard isSignedCommandLineTool(bundleURL: bundleURL, sourceURL: sourceURL) else {
             throw PrivilegedHelperError.commandLineToolFailed(
                 reason: "The command-line tool at \(sourceURL.path) isn’t signed by Loop’s developer."
             )
@@ -276,21 +284,23 @@ final class PrivilegedHelper: NSObject, PrivilegedHelperProtocol {
         return sourceURL
     }
 
-    private func isSignedCommandLineTool(at url: URL) -> Bool {
+    private func isSignedCommandLineTool(bundleURL: URL, sourceURL: URL) -> Bool {
         var staticCode: SecStaticCode?
         var requirement: SecRequirement?
 
-        guard SecStaticCodeCreateWithPath(url as CFURL, SecCSFlags(), &staticCode) == errSecSuccess, let staticCode,
+        guard let declaredExecutableURL = Bundle(url: bundleURL)?.executableURL,
+              LoopSupportPaths.canonical(declaredExecutableURL) == LoopSupportPaths.canonical(sourceURL),
+              SecStaticCodeCreateWithPath(bundleURL as CFURL, SecCSFlags(), &staticCode) == errSecSuccess, let staticCode,
               SecRequirementCreateWithString(PrivilegedHelperConstants.commandLineToolRequirement as CFString, SecCSFlags(), &requirement) == errSecSuccess,
               let requirement
         else {
-            log.error("Couldn’t prepare the signature check for \(url.path)")
+            log.error("Couldn’t prepare the signature check for \(bundleURL.path)")
             return false
         }
 
         let status = SecStaticCodeCheckValidity(staticCode, SecCSFlags(rawValue: kSecCSCheckAllArchitectures), requirement)
         guard status == errSecSuccess else {
-            log.error("Command-line tool signature check failed for \(url.path), status \(status)")
+            log.error("Command-line tool signature check failed for \(bundleURL.path), status \(status)")
             return false
         }
 
@@ -437,8 +447,20 @@ final class PrivilegedHelper: NSObject, PrivilegedHelperProtocol {
             )
         }
 
+        let requirement: SecRequirement?
+        do {
+            requirement = try CodeSigningIdentity.sameTeamRequirement()
+        } catch {
+            throw bundleValidationFailure(
+                operation: operation,
+                rollbackID: rollbackID,
+                path: bundleURL.path,
+                reason: "Couldn't create the code signing requirement: \(error.localizedDescription)"
+            )
+        }
+
         let validationFlags = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures)
-        let validationStatus = SecStaticCodeCheckValidity(staticCode, validationFlags, nil)
+        let validationStatus = SecStaticCodeCheckValidity(staticCode, validationFlags, requirement)
         guard validationStatus == errSecSuccess else {
             throw bundleValidationFailure(
                 operation: operation,
@@ -585,6 +607,76 @@ final class PrivilegedHelper: NSObject, PrivilegedHelperProtocol {
             log.success("Removed existing backup at \(backupBundleURL.path)")
         }
 
+        do {
+            try BundleExchange.swap(currentURL, stagedURL)
+        } catch {
+            log.warn("Couldn't swap in one step, moving instead: \(error.localizedDescription)")
+            try performMovingSwap(
+                currentURL: currentURL,
+                stagedURL: stagedURL,
+                backupBundleURL: backupBundleURL,
+                backupUID: backupUID,
+                backupGID: backupGID
+            )
+            return
+        }
+        log.success("Swapped staged app into current location")
+
+        // The old app is now at the staging path
+        do {
+            try applyOwnershipRecursively(at: stagedURL, uid: backupUID, gid: backupGID)
+            try fileManager.moveItem(at: stagedURL, to: backupBundleURL)
+            log.success("Moved old app to backup location")
+        } catch {
+            log.warn("Backing up the old app failed; swapping it back")
+
+            do {
+                try BundleExchange.swap(currentURL, stagedURL)
+                try applyRootOwnershipRecursively(at: currentURL)
+                log.success("Swapped the old app back into place")
+            } catch {
+                log.error("Swapping the old app back failed: \(error.localizedDescription)")
+            }
+
+            throw error
+        }
+
+        do {
+            try applyRootOwnershipRecursively(at: currentURL)
+            log.success("Applied root ownership to installed app")
+        } catch {
+            log.warn("Applying root ownership failed; restoring the old app from backup")
+            restoreBackupAfterFailedSwap(currentURL: currentURL, backupBundleURL: backupBundleURL)
+            throw error
+        }
+
+        log.success("Privileged atomic swap completed")
+    }
+
+    private func restoreBackupAfterFailedSwap(currentURL: URL, backupBundleURL: URL) {
+        do {
+            if fileManager.fileExists(atPath: currentURL.path) {
+                try fileManager.removeItem(at: currentURL)
+                log.info("Removed partially installed app before rollback restore")
+            }
+
+            try fileManager.moveItem(at: backupBundleURL, to: currentURL)
+            log.info("Moved backup app back into current location")
+            try applyRootOwnershipRecursively(at: currentURL)
+            log.success("Rollback to backup completed")
+        } catch {
+            log.error("Rollback to backup failed: \(error.localizedDescription)")
+        }
+    }
+
+    /// Moves the current app aside and the staged app in, for when they can't be swapped in one step.
+    private func performMovingSwap(
+        currentURL: URL,
+        stagedURL: URL,
+        backupBundleURL: URL,
+        backupUID: uid_t,
+        backupGID: gid_t
+    ) throws {
         try fileManager.moveItem(at: currentURL, to: backupBundleURL)
         log.success("Moved current app to backup location")
         try applyOwnershipRecursively(at: backupBundleURL, uid: backupUID, gid: backupGID)
@@ -597,21 +689,7 @@ final class PrivilegedHelper: NSObject, PrivilegedHelperProtocol {
             log.success("Applied root ownership to installed app")
         } catch {
             log.warn("Swap failed after backup move; attempting rollback")
-
-            do {
-                if fileManager.fileExists(atPath: currentURL.path) {
-                    try fileManager.removeItem(at: currentURL)
-                    log.info("Removed partially installed app before rollback restore")
-                }
-
-                try fileManager.moveItem(at: backupBundleURL, to: currentURL)
-                log.info("Moved backup app back into current location")
-                try applyRootOwnershipRecursively(at: currentURL)
-                log.success("Rollback to backup completed")
-            } catch {
-                log.error("Rollback to backup failed: \(error.localizedDescription)")
-            }
-
+            restoreBackupAfterFailedSwap(currentURL: currentURL, backupBundleURL: backupBundleURL)
             throw error
         }
 

@@ -20,7 +20,6 @@ final class LoopManager {
     /// Initialized when Loop opens with a target window and screen.
     private(set) var resizeContext: ResizeContext = .init()
 
-    private let windowActionCache = WindowActionCache()
     private let indicatorService = WindowActionIndicatorService()
     private let updater = Updater.shared
 
@@ -30,22 +29,68 @@ final class LoopManager {
 
     /// Opening prepares resizeContext asynchronously. We track that setup separately
     /// so rapid trigger events cannot act on the previous/default context.
-    private var isLoopOpening: Bool = false
-    private var pendingOpeningAction: WindowAction?
-    private var shouldCancelOpening: Bool = false
+    private struct Opening {
+        let id = UUID()
+        let window: Window?
+        let openedByKeybind: Bool
+        var action: WindowAction
+        var reverseCycleWithShift: Bool?
+        var didAcceptKeybind: Bool
+        var closeAfterOpening = false
+        var cancelled = false
+    }
+
+    private enum KeybindOpeningState {
+        case idle, accepted, closing
+    }
+
+    private let keybindOpeningStateMirror = OSAllocatedUnfairLock(initialState: KeybindOpeningState.idle)
+    private let keybindSessionIDMirror = OSAllocatedUnfairLock<UUID?>(initialState: nil)
+    private var opening: Opening? {
+        didSet {
+            let status: KeybindOpeningState = if let opening, opening.didAcceptKeybind, !opening.cancelled {
+                opening.closeAfterOpening ? .closing : .accepted
+            } else {
+                .idle
+            }
+            keybindOpeningStateMirror.withLock { $0 = status }
+
+            if let opening {
+                keybindSessionIDMirror.withLock { $0 = opening.openedByKeybind && !opening.cancelled ? opening.id : nil }
+            } else if !isLoopActive {
+                keybindSessionIDMirror.withLock { $0 = nil }
+            }
+        }
+    }
+
     private var hideIndicatorOnNoSelection = false
     private var actionRevision: UInt64 = 0
 
     private(set) var isLoopActive: Bool = false {
         didSet {
-            let value = isLoopActive
-            isLoopActiveMirror.withLock { $0 = value }
+            updateActiveWindowState()
+            if !isLoopActive {
+                keybindSessionIDMirror.withLock { $0 = nil }
+            }
         }
     }
 
-    private let isLoopActiveMirror = OSAllocatedUnfairLock<Bool>(initialState: false)
+    private enum ActiveWindowState {
+        case closed, withWindow, withoutWindow
+    }
+
+    private let activeWindowStateMirror = OSAllocatedUnfairLock(initialState: ActiveWindowState.closed)
     nonisolated var isLoopActiveAtomic: Bool {
-        isLoopActiveMirror.withLock { $0 }
+        activeWindowStateMirror.withLock { $0 != .closed }
+    }
+
+    private func updateActiveWindowState() {
+        let state: ActiveWindowState = if isLoopActive {
+            resizeContext.window == nil ? .withoutWindow : .withWindow
+        } else {
+            .closed
+        }
+        activeWindowStateMirror.withLock { $0 = state }
     }
 
     private let hasParentCycleActionMirror = OSAllocatedUnfairLock<Bool>(initialState: false)
@@ -60,12 +105,15 @@ final class LoopManager {
     )
 
     private(set) lazy var keybindTrigger = KeybindTrigger(
-        windowActionCache: windowActionCache,
-        openCallback: { [weak self] action in
+        openCallback: { [weak self] selection, request in
             Task {
-                try? await self?.openLoop(
-                    startingAction: action,
-                    hideIndicatorOnNoSelection: Defaults[.hideOnNoSelectionForKeybinds]
+                defer { request?.reject() }
+                _ = try? await self?.openLoop(
+                    startingAction: selection.action,
+                    hideIndicatorOnNoSelection: Defaults[.hideOnNoSelectionForKeybinds],
+                    reverseCycleWithShift: selection.reverseCycleWithShift,
+                    openedByKeybind: true,
+                    keybindOpenRequest: request
                 )
             }
         },
@@ -74,8 +122,22 @@ final class LoopManager {
                 await self?.closeLoop(forceClose: forceClose)
             }
         },
+        inputInterruptedCallback: { [weak self] in
+            guard let sessionID = self?.keybindSessionIDMirror.withLock({ $0 }) else { return }
+            Task { [weak self] in
+                guard let self, keybindSessionIDMirror.withLock({ $0 == sessionID }) else { return }
+                await closeLoop(forceClose: true)
+            }
+        },
         checkIfLoopOpen: { [weak self] in
-            self?.isLoopActiveAtomic ?? false
+            guard let self else { return false }
+            return isLoopActiveAtomic && keybindOpeningStateMirror.withLock { $0 != .closing }
+        },
+        checkIfLoopHasNoWindow: { [weak self] in
+            self?.activeWindowStateMirror.withLock { $0 == .withoutWindow } ?? false
+        },
+        checkIfOpeningFromKeybind: { [weak self] in
+            self?.keybindOpeningStateMirror.withLock { $0 != .idle } ?? false
         }
     )
 
@@ -97,12 +159,11 @@ final class LoopManager {
     )
 
     private(set) lazy var multitouchTrigger = MultitouchTrigger(
-        windowActionCache: windowActionCache,
-        openCallback: { [weak self] action, window in
+        openCallback: { [weak self] action, target in
             guard let self else { return .cancelled }
             return try await openLoop(
                 startingAction: action,
-                window: window,
+                target: target,
                 hideIndicatorOnNoSelection: Defaults[.hideOnNoSelectionForGestures]
             )
         },
@@ -123,11 +184,11 @@ final class LoopManager {
         },
         checkIfLoopOpen: { [weak self] in
             self?.isLoopActive ?? false
-        }
+        },
+        canSelectWithoutWindow: { Self.canSelectWithoutWindow($0) }
     )
 
     private(set) lazy var mouseInteractionObserver = MouseInteractionObserver(
-        windowActionCache: windowActionCache,
         changeAction: { [weak self] newAction in
             Task {
                 // If the mouse moved, that means that the keybind trigger should no longer passthrough special events such as the emoji key.
@@ -228,9 +289,7 @@ final class LoopManager {
         multitouchTrigger.shutdown()
         triggerKeyTimeoutTimer.cancel()
 
-        isLoopOpening = false
-        pendingOpeningAction = nil
-        shouldCancelOpening = false
+        opening = nil
         isLoopActive = false
         hasParentCycleActionMirror.withLock { $0 = false }
     }
@@ -268,9 +327,14 @@ enum LoopOpenResult {
 extension LoopManager {
     private func openLoop(
         startingAction: WindowAction,
-        window: Window? = nil,
-        hideIndicatorOnNoSelection: Bool
+        target: TargetWindow = .fallback,
+        hideIndicatorOnNoSelection: Bool,
+        reverseCycleWithShift: Bool? = nil,
+        openedByKeybind: Bool = false,
+        keybindOpenRequest: KeybindOpenRequest? = nil
     ) async throws -> LoopOpenResult {
+        if opening?.closeAfterOpening == true { return .cancelled }
+
         guard AccessibilityManager.shared.isGranted else {
             throw LoopManagerError.accessibilityNotGranted
         }
@@ -279,44 +343,76 @@ extension LoopManager {
             throw LoopManagerError.missionControlShowing
         }
 
-        guard !isLoopOpening else {
+        if var opening, !isLoopActive {
+            guard !opening.cancelled,
+                  keybindOpenRequest == nil || opening.window != nil || Self.canSelectWithoutWindow(startingAction)
+            else { return .cancelled }
+
             if startingAction.direction != .noSelection {
-                pendingOpeningAction = startingAction
+                opening.action = startingAction
+                opening.reverseCycleWithShift = reverseCycleWithShift
             }
+            setOpening(opening, accepting: keybindOpenRequest)
             return .alreadyOpening
         }
 
         guard !isLoopActive else {
+            // Without a window, the radial menu still switches to the action and warns if it needs one
+            _ = keybindOpenRequest?.accept()
             // If using Karabiner-Elements, TriggerKeybindObserver may call openLoop twice, as key events arrive in quick succession.
             // This happens because Karabiner-Elements sends modifier keys and other keys as separate, rapid events.
             // As a result, Loop might be opened before the full keybind is pressed.
             // In these cases, we can simply update the action instead of reopening the Loop.
             if startingAction.direction != .noSelection { // Can switch to .noAction still!
-                await changeAction(startingAction, disableHapticFeedback: true)
+                await changeAction(startingAction, disableHapticFeedback: true, reverseCycleWithShift: reverseCycleWithShift)
             }
 
             return .alreadyOpen
         }
 
-        let window = window ?? WindowUtility.userDefinedTargetWindow()
+        let window: Window? = switch target {
+        case .fallback: WindowUtility.userDefinedTargetWindow()
+        case let .window(window): window
+        case .noWindow: nil
+        }
 
-        switch WindowUtility.rejection(for: window) {
+        let rejection = WindowUtility.rejection(for: window)
+        var resolvedStartingAction = startingAction
+        if startingAction.direction == .cycle, rejection != nil {
+            let context = ResizeContext(window: window)
+            await context.refreshResolvedState()
+            resolvedStartingAction = proposeCycleAction(
+                startingAction,
+                canAdvance: true,
+                resumeProgress: false,
+                reverse: false,
+                reverseCycleWithShift: reverseCycleWithShift,
+                context: context
+            )?.action ?? startingAction
+        }
+
+        switch resolvedStartingAction.direction.switchesDesktop ? nil : rejection {
         case .appExcluded: throw LoopManagerError.appExcluded
         case .fullscreenWindow: throw LoopManagerError.fullscreenWindow
         case nil: break
         }
 
+        if keybindOpenRequest != nil, window == nil, !Self.canSelectWithoutWindow(startingAction) { return .cancelled }
+        let newOpening = Opening(
+            window: window,
+            openedByKeybind: openedByKeybind,
+            action: startingAction,
+            reverseCycleWithShift: reverseCycleWithShift,
+            didAcceptKeybind: false
+        )
+        setOpening(newOpening, accepting: keybindOpenRequest)
+
         actionRevision += 1
-        isLoopOpening = true
         self.hideIndicatorOnNoSelection = hideIndicatorOnNoSelection
-        pendingOpeningAction = nil
-        shouldCancelOpening = false
         hasParentCycleActionMirror.withLock { $0 = false }
 
         defer {
-            isLoopOpening = false
-            pendingOpeningAction = nil
-            shouldCancelOpening = false
+            if opening?.id == newOpening.id { opening = nil }
         }
 
         log.info("Opening Loop with starting action: \(startingAction) and target window: \(window?.description ?? "(none)")")
@@ -335,16 +431,17 @@ extension LoopManager {
             .zero
         }
 
-        resizeContext = ResizeContext(
+        let preparedContext = ResizeContext(
             window: window,
             initialFrame: initialFrame,
             initialMousePosition: NSEvent.mouseLocation
         )
-        await resizeContext.refreshResolvedState()
+        await preparedContext.refreshResolvedState()
 
-        guard !shouldCancelOpening else {
+        guard let currentOpening = opening, currentOpening.id == newOpening.id, !currentOpening.cancelled else {
             return .cancelled
         }
+        resizeContext = preparedContext
 
         if !Defaults[.disableCursorInteraction] {
             mouseInteractionObserver.start(initialMousePosition: resizeContext.initialMousePosition)
@@ -353,10 +450,42 @@ extension LoopManager {
         isLoopActive = true
         indicatorService.openAndUpdate(context: resizeContext, hideOnNoSelection: hideIndicatorOnNoSelection)
 
-        await changeAction(pendingOpeningAction ?? startingAction, disableHapticFeedback: true)
+        await changeAction(
+            currentOpening.action,
+            disableHapticFeedback: true,
+            reverseCycleWithShift: currentOpening.reverseCycleWithShift
+        )
 
-        triggerKeyTimeoutTimer.start()
+        guard let completed = opening, completed.id == newOpening.id, !completed.cancelled else { return .cancelled }
+        opening = nil
+        if completed.closeAfterOpening {
+            await closeLoop(forceClose: false)
+        } else {
+            triggerKeyTimeoutTimer.start()
+        }
         return .opened
+    }
+
+    private func setOpening(_ opening: Opening, accepting request: KeybindOpenRequest?) {
+        var accepted = opening
+        accepted.didAcceptKeybind = true
+
+        // The event tap must see the opening before it can handle the matching key-up.
+        // Once it stops waiting, the key has reached the app, but its action still runs
+        guard let request, request.accept(beforeSignaling: { self.opening = accepted }) else {
+            self.opening = opening
+            return
+        }
+    }
+
+    static func canSelectWithoutWindow(_ action: WindowAction) -> Bool {
+        // A fresh cycle starts at its first step, even when advancing backward.
+        guard let action = action.direction == .cycle ? action.cycleActions?.first : action else { return false }
+        if action.direction == .stash, let screen = ScreenUtility.screen(for: action, window: nil) {
+            return StashManager.shared.stashedWindow(for: action, on: screen) != nil
+        }
+        // No selection needs no window to show, but there's nothing to run without one
+        return !action.direction.isNoOp && !action.direction.needsWindow
     }
 
     private func closeLoop(forceClose: Bool) async {
@@ -364,8 +493,14 @@ extension LoopManager {
             actionRevision += 1
         }
 
-        if isLoopOpening {
-            shouldCancelOpening = true
+        if var opening {
+            if opening.didAcceptKeybind, !forceClose {
+                opening.closeAfterOpening = true
+                self.opening = opening
+                return
+            }
+            opening.cancelled = true
+            self.opening = opening
         }
 
         guard isLoopActive == true else { return }
@@ -419,7 +554,8 @@ extension LoopManager {
         disableHapticFeedback: Bool = false,
         canAdvanceCycle: Bool = true,
         resumeCycleProgress: Bool = false,
-        reverse: Bool = false
+        reverse: Bool = false,
+        reverseCycleWithShift: Bool? = nil
     ) async {
         var newAction = newAction
         if reverse, newAction.direction != .cycle {
@@ -463,13 +599,16 @@ extension LoopManager {
                 newAction,
                 canAdvance: canAdvanceCycle,
                 resumeProgress: resumeCycleProgress,
-                reverse: reverse
+                reverse: reverse,
+                reverseCycleWithShift: reverseCycleWithShift
             )
             if let cycleProposal {
                 newAction = cycleProposal.action
             } else if !canAdvanceCycle {
                 newAction = .init(.noAction)
             }
+
+            guard newAction.direction.isNoOp || newAction.direction.switchesDesktop || WindowUtility.rejection(for: originatingContext.window) == nil else { return }
 
             // Prevents an endless loop of cycling screens. example: when a cycle only consists of:
             // 1. next screen
@@ -504,6 +643,7 @@ extension LoopManager {
                 return
             }
         } else {
+            guard newAction.direction.isNoOp || newAction.direction.switchesDesktop || WindowUtility.rejection(for: originatingContext.window) == nil else { return }
             // By removing the parent cycle action, a left click will not advance the user's previously set cycle.
             newParentAction = nil
         }
@@ -518,6 +658,7 @@ extension LoopManager {
             }
 
             originatingContext.commitWindowTarget(preparedTarget)
+            updateActiveWindowState()
         }
 
         if newAction.direction.willChangeScreen {
@@ -538,7 +679,7 @@ extension LoopManager {
 
             if let parent = newParentAction {
                 setResizeAction(to: newAction, parent: newParentAction)
-                await changeAction(parent, triggeredFromScreenChange: true)
+                await changeAction(parent, triggeredFromScreenChange: true, reverseCycleWithShift: reverseCycleWithShift)
             } else if !Defaults[.previewVisibility] {
                 if !disableHapticFeedback {
                     performHapticFeedback()
@@ -584,6 +725,7 @@ extension LoopManager {
                         }
 
                         originatingContext.commitWindowTarget(preparedTarget)
+                        updateActiveWindowState()
                         log.info("Focusing window: \(newTargetWindow)")
                         await newTargetWindow.focus()
                     }
@@ -600,18 +742,21 @@ extension LoopManager {
         _ action: WindowAction,
         canAdvance: Bool,
         resumeProgress: Bool,
-        reverse: Bool
+        reverse: Bool,
+        reverseCycleWithShift: Bool? = nil,
+        context: ResizeContext? = nil
     ) -> CycleActionCoordinator.Proposal? {
         // Allow cycling backwards only if:
-        // - Shift is not part of the action's keybind (eligibleForReverseCycle)
+        // - Shift is not part of the action's keybind
         // - Shift is not part of the trigger key
         // - The user has enabled the setting
-        let allowReverseCycle = action.eligibleForReverseCycle
-            && Defaults[.triggerKey].contains(.kVK_Shift) == false
+        let allowReverseCycle = action.direction == .cycle
+            && !WindowActionCache.shared.keys(for: action).contains(.kVK_Shift)
+            && Defaults[.triggerKey].baseModifiers.contains(.kVK_Shift) == false
             && Defaults[.cycleBackwardsOnShiftPressed]
 
         let mode: CycleActionCoordinator.SelectionMode = if canAdvance {
-            reverse || (allowReverseCycle && keybindTrigger.effectiveEventFlags.contains(.maskShift))
+            reverse || (reverseCycleWithShift ?? (allowReverseCycle && keybindTrigger.effectiveEventFlags.contains(.maskShift)))
                 ? .advance(.backward)
                 : .advance(.forward)
         } else if resumeProgress {
@@ -620,7 +765,7 @@ extension LoopManager {
             .selectCurrent
         }
 
-        return resizeContext.proposeCycleAction(
+        return (context ?? resizeContext).proposeCycleAction(
             in: action,
             restartAtBeginningWhenInterrupted: Defaults[.cycleModeRestartEnabled],
             mode: mode

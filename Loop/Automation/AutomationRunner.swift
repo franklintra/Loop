@@ -88,13 +88,17 @@ struct AutomationRunner {
             return await run(WindowAction(direction), target: .action(direction.automationKey), options: options)
 
         case let .binding(kind, id):
-            let bindings = LoopAutomationCatalog().bindings(of: kind)
-            guard let binding = bindings.first(where: { $0.id?.lowercased() == id.lowercased() }) else {
+            guard let binding = LoopAutomationCatalog().binding(of: kind, id: id) else {
                 return .failure(.notFound, message: "Unknown \(kind.noun): \(id)", suggesting: .list(kind.listSubject))
             }
 
             guard let action = binding.action, !action.direction.isNoOp else {
                 return .failure(.failed, message: "\(target) doesn’t run an action")
+            }
+
+            // Keeps the id it was called by, so the call still finds it after a rename
+            if let id = binding.id {
+                BindingStore.keep(id, for: binding.identity)
             }
 
             return await run(action, target: target, options: options)
@@ -104,12 +108,12 @@ struct AutomationRunner {
     /// Runs the first keybind with this name, like `action/<name>` and `keybind/<name>` did.
     /// `action/` only matched custom and stash actions by name, so a cycle can't take over a built-in action's name.
     private func runKeybind(named name: String, scope: AutomationRequest.LegacyNameScope, options: LoopTargetOptions) async -> LoopAutomationResponse {
-        let bindings = LoopAutomationCatalog().keyBindings.filter { binding in
-            scope == .keybinds || binding.action?.direction.isCustomizable == true
-        }
-        if let binding = bindings.first(where: { $0.action?.name?.lowercased() == name.lowercased() }),
-           let target = binding.target {
-            return await run(target, options: options)
+        // Runs it without saving its id, as the caller finds it by name
+        if let binding = LoopAutomationCatalog().legacyKeybind(named: name, scope: scope), let target = binding.target {
+            guard let action = binding.action, !action.direction.isNoOp else {
+                return .failure(.failed, message: "\(target) doesn’t run an action")
+            }
+            return await run(action, target: target, options: options)
         }
 
         if scope == .customOrBuiltIn, let direction = LoopAutomationCatalog.builtInAction(named: name) {
@@ -125,15 +129,28 @@ struct AutomationRunner {
             return .failure(.unavailable, message: "Loop needs Accessibility access to move windows. Grant it in System Settings, then try again.")
         }
 
+        // Desktop switches act on the display under the cursor, so a window or app target would only be resolved and ignored
+        if action.direction.switchesDesktop, options.windowID != nil || options.bundleID != nil {
+            return .failure(.invalidRequest, message: "\(action.direction.automationKey) switches the desktop under the cursor, so it can’t target a window or app")
+        }
+
         let window: Window?
-        switch await resolveWindow(options: options) {
+        switch action.direction.switchesDesktop ? .success(nil) : await resolveWindow(options: options) {
         case let .success(resolved):
             window = resolved
         case let .failure(error):
             return LoopAutomationResponse(error: error)
         }
 
-        switch WindowUtility.rejection(for: window) {
+        guard let resolvedAction = await resolveCycle(action, for: window), !resolvedAction.direction.isNoOp else {
+            return .failure(.failed, message: "\(target) has nothing to run")
+        }
+
+        if resolvedAction.direction.switchesDesktop, options.windowID != nil || options.bundleID != nil {
+            return .failure(.invalidRequest, message: "\(resolvedAction.direction.automationKey) switches the desktop under the cursor, so it can’t target a window or app")
+        }
+
+        switch resolvedAction.direction.switchesDesktop ? nil : WindowUtility.rejection(for: window) {
         case .appExcluded:
             return .failure(.excludedApp, message: "\(window?.nsRunningApplication?.localizedName ?? "This app") is excluded in Loop’s settings")
         case .fullscreenWindow:
@@ -142,11 +159,7 @@ struct AutomationRunner {
             break
         }
 
-        guard let resolvedAction = await resolveCycle(action, for: window), !resolvedAction.direction.isNoOp else {
-            return .failure(.failed, message: "\(target) has nothing to run")
-        }
-
-        if window == nil, !resolvedAction.direction.willFocusWindow {
+        if window == nil, !resolvedAction.direction.willFocusWindow, !resolvedAction.direction.switchesDesktop {
             return .failure(.noWindow, message: "No window to act on")
         }
 
@@ -181,6 +194,8 @@ struct AutomationRunner {
         guard result.success else {
             let message = if appliedAction.direction.willFocusWindow {
                 "No window to focus in that direction"
+            } else if appliedAction.direction.switchesDesktop {
+                "Couldn’t switch to that desktop"
             } else if appliedAction.direction.spaceDestination != nil {
                 "There’s no desktop to move the window to"
             } else {
@@ -189,7 +204,7 @@ struct AutomationRunner {
             return .failure(.failed, message: message)
         }
 
-        let actedOn = result.newTargetWindow ?? window
+        let actedOn = appliedAction.direction.switchesDesktop ? nil : (result.newTargetWindow ?? window)
         return LoopAutomationResponse(
             result: .run(
                 LoopRunResult(
@@ -204,7 +219,7 @@ struct AutomationRunner {
     /// The action after a cycle's screen switching action, unless it switches screens too, which keybinds also stop at
     static func cycleAction(after action: WindowAction, in cycle: WindowAction) -> WindowAction? {
         guard cycle.direction == .cycle,
-              let actions = cycle.cycle,
+              let actions = cycle.cycleActions,
               let index = actions.firstIndex(where: { $0.id == action.id })
         else {
             return nil
@@ -313,6 +328,10 @@ struct AutomationRunner {
             }
 
             return .success(targetScreen)
+        }
+
+        if action.direction.switchesDesktop, options.screenID != nil {
+            return .failure(LoopAutomationError(.invalidRequest, message: "\(action.direction.automationKey) switches the desktop under the cursor, so it can’t be combined with a screen ID"))
         }
 
         if let screenID = options.screenID {

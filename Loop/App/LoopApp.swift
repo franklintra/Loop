@@ -9,7 +9,6 @@ import Defaults
 import SwiftUI
 import TrackpadGestures
 
-@main
 struct LoopApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @Default(.hideMenuBarIcon) var hideMenuBarIcon

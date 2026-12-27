@@ -6,6 +6,7 @@
 //
 
 import Defaults
+import os
 import Scribe
 import SwiftUI
 
@@ -23,6 +24,13 @@ final class WindowActionEngine {
 
     @MainActor
     private var actionTasks: [CGWindowID: Task<Result, any Error>] = [:]
+
+    /// Desktop switches don't record on a window, so cycles of them continue from this instead
+    private let lastDesktopSwitchState = OSAllocatedUnfairLock<WindowAction?>(initialState: nil)
+
+    var lastDesktopSwitch: WindowAction? {
+        lastDesktopSwitchState.withLock { $0 }
+    }
 
     /// Result of applying a window action
     struct Result {
@@ -69,7 +77,8 @@ final class WindowActionEngine {
     /// - Throws: `CancellationError` if a new action is applied to the same window
     @concurrent
     func apply(context: ResizeContext) async throws -> Result {
-        guard let windowID = context.window?.cgWindowID else {
+        // Desktop switches act on the display, so they don't need a window
+        guard !context.action.direction.switchesDesktop, let windowID = context.window?.cgWindowID else {
             return try await performApply(context: context)
         }
 
@@ -111,6 +120,13 @@ final class WindowActionEngine {
             return await handleFocusAction(context.action, currentWindow: context.window)
         }
 
+        if direction.switchesDesktop, let destination = direction.spaceDestination {
+            guard await SpaceSwitcher.shared.switchDesktop(destination) else { return .failed }
+            let action = context.action
+            lastDesktopSwitchState.withLock { $0 = action }
+            return .noOp
+        }
+
         // Cross-space throws
         if let window = context.window, let destination = direction.spaceDestination {
             return await throwWindow(window, to: destination) ? .noOp : .failed
@@ -123,7 +139,7 @@ final class WindowActionEngine {
         }
 
         // Quick actions that don't require resize logic
-        if let result = handleQuickAction(context.action, window: context.window) {
+        if let result = await handleQuickAction(context.action, window: context.window) {
             return result
         }
 
@@ -161,10 +177,10 @@ final class WindowActionEngine {
 
     /// Handles quick actions that don't require the full resize flow.
     /// Returns nil if the action is not a quick action.
-    private func handleQuickAction(_ action: WindowAction, window: Window?) -> Result? {
+    private func handleQuickAction(_ action: WindowAction, window: Window?) async -> Result? {
         guard let window else {
             // Quick actions require a window
-            if [.hide, .minimize, .fullscreen, .minimizeOthers].contains(action.direction) {
+            if [.hide, .close, .minimize, .fullscreen, .minimizeOthers].contains(action.direction) {
                 log.info("Cannot apply quick action without a target window")
                 return .failed
             }
@@ -175,6 +191,8 @@ final class WindowActionEngine {
         case .hide:
             window.toggleHidden()
             return .noOp
+        case .close:
+            return await window.close() ? .noOp : .failed
         case .minimize:
             window.toggleMinimized()
             return .noOp
@@ -182,7 +200,8 @@ final class WindowActionEngine {
             window.toggleFullscreen()
             return .noOp
         case .minimizeOthers:
-            minimizeOtherWindows(exceptWindow: window)
+            let stashedWindowIDs = await StashManager.shared.stashedWindowIDs
+            minimizeOtherWindows(exceptWindow: window, keeping: stashedWindowIDs)
             return .noOp
         default:
             return nil
@@ -191,10 +210,14 @@ final class WindowActionEngine {
 
     // MARK: - Helpers
 
-    private func minimizeOtherWindows(exceptWindow: Window) {
+    /// Stashed windows are kept, since they're parked at the screen edge to be recalled
+    private func minimizeOtherWindows(exceptWindow: Window, keeping keptWindowIDs: Set<CGWindowID>) {
         let allWindows = WindowUtility.windowList()
         let windowsToMinimize = allWindows.filter {
-            $0.cgWindowID != exceptWindow.cgWindowID && !$0.minimized && !$0.isWindowHidden
+            $0.cgWindowID != exceptWindow.cgWindowID
+                && !keptWindowIDs.contains($0.cgWindowID)
+                && !$0.minimized
+                && !$0.isWindowHidden
         }
 
         log.info("Minimizing \(windowsToMinimize.count) other windows")
@@ -205,27 +228,6 @@ final class WindowActionEngine {
     }
 
     // MARK: - Cross-Space Window Throw
-
-    enum SpaceDestination: CustomStringConvertible {
-        case previousSpace
-        case nextSpace
-        case desktop(UInt)
-
-        var description: String {
-            switch self {
-            case .previousSpace: "previous space"
-            case .nextSpace: "next space"
-            case let .desktop(n): "desktop \(n)"
-            }
-        }
-
-        var desktopNumber: UInt? {
-            if case let .desktop(number) = self {
-                return number
-            }
-            return nil
-        }
-    }
 
     /// Whether the window could be moved, which it can't when that desktop doesn't exist
     private func throwWindow(_ window: Window, to space: SpaceDestination) async -> Bool {
@@ -248,7 +250,6 @@ final class WindowActionEngine {
             return false
         }
 
-        SkyLightToolBelt.moveWindow(window.cgWindowID, toSpace: targetSpace.id)
-        return true
+        return await DockWindowMover.shared.moveWindow(window, toSpace: targetSpace.id)
     }
 }

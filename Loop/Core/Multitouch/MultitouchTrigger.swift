@@ -14,16 +14,17 @@ import SwiftUI
 @Loggable
 @MainActor
 final class MultitouchTrigger {
-    private let windowActionCache: WindowActionCache
-    private let openCallback: (WindowAction, Window) async throws -> LoopOpenResult
+    private let openCallback: (WindowAction, TargetWindow) async throws -> LoopOpenResult
     private let closeCallback: (Bool) -> ()
     private let changeActionCallback: (WindowAction, _ reverse: Bool, _ canAdvanceCycle: Bool) -> ()
     private let checkIfLoopOpen: () -> Bool
+    private let canSelectWithoutWindow: (WindowAction) -> Bool
 
     private let gestureMonitor = SubsurfaceMonitor()
     private(set) lazy var systemGestureFilter = SystemGestureFilter(
         gestureMonitor: gestureMonitor,
-        isCursorInTitlebar: { [weak self] touchID in self?.targetResolver.isCursorInTitlebar(touchID: touchID) ?? false }
+        isCursorInTitlebar: { [weak self] touchID in self?.targetResolver.isCursorInTitlebar(touchID: touchID) ?? false },
+        isCursorOverExcludedApp: { [weak self] touchID in self?.targetResolver.isCursorOverExcludedApp(touchID: touchID) ?? false }
     )
     private lazy var gestureBlocker = MultitouchGestureBlocker(systemGestureFilter: systemGestureFilter)
 
@@ -41,29 +42,31 @@ final class MultitouchTrigger {
     let targetResolver = MultitouchTargetResolver()
 
     private var gesturesObservationTask: Task<(), Never>?
-    private var radialMenuActionsObservationTask: Task<(), Never>?
     private var isStarted = false
 
-    let swipeStepSize: CGFloat = 0.15
-    /// Later pinch repeats are this far apart. The first action fires sooner.
-    let magnifyStepSize: CGFloat = 0.2
+    /// Swipe repeats are this far apart, in millimetres.
+    let swipeStepSize: CGFloat = 20
+    /// Pinch repeats are this far apart, in millimetres.
+    let magnifyStepSize: CGFloat = 18
 
-    var radialMenuActions = RadialMenuAction.userConfiguredActions
+    var radialMenuActions: [RadialMenuBinding] {
+        WindowActionCache.shared.linkResolver.radialMenuActions
+    }
 
-    private static let failedToResolveKeybindAction: WindowAction = .init(.noAction)
+    private static let unresolvedLinkAction: WindowAction = .init(.noAction)
 
     init(
-        windowActionCache: WindowActionCache,
-        openCallback: @escaping (WindowAction, Window) async throws -> LoopOpenResult,
+        openCallback: @escaping (WindowAction, TargetWindow) async throws -> LoopOpenResult,
         closeCallback: @escaping (Bool) -> (),
         changeAction: @escaping (WindowAction, _ reverse: Bool, _ canAdvanceCycle: Bool) -> (),
-        checkIfLoopOpen: @escaping () -> Bool
+        checkIfLoopOpen: @escaping () -> Bool,
+        canSelectWithoutWindow: @escaping (WindowAction) -> Bool
     ) {
-        self.windowActionCache = windowActionCache
         self.openCallback = openCallback
         self.closeCallback = closeCallback
         self.changeActionCallback = changeAction
         self.checkIfLoopOpen = checkIfLoopOpen
+        self.canSelectWithoutWindow = canSelectWithoutWindow
     }
 
     func start() {
@@ -71,20 +74,11 @@ final class MultitouchTrigger {
         isStarted = true
 
         rebuildRecognizers()
-        radialMenuActions = RadialMenuAction.userConfiguredActions
 
         gesturesObservationTask = Task { [weak self] in
-            // Watch keybinds too, so gestures referencing a deleted keybind stay in sync.
-            for await _ in Defaults.updates(.gestures, .keybinds, initial: false) {
+            for await _ in Defaults.updates(.gestures, initial: false) {
                 guard !Task.isCancelled, let self else { break }
                 rebuildRecognizers()
-            }
-        }
-
-        radialMenuActionsObservationTask = Task { [weak self] in
-            for await _ in Defaults.updates(.enableRadialMenuCustomization, .radialMenuActions, initial: false) {
-                guard !Task.isCancelled, let self else { break }
-                radialMenuActions = RadialMenuAction.userConfiguredActions
             }
         }
     }
@@ -95,8 +89,6 @@ final class MultitouchTrigger {
 
         gesturesObservationTask?.cancel()
         gesturesObservationTask = nil
-        radialMenuActionsObservationTask?.cancel()
-        radialMenuActionsObservationTask = nil
 
         stopGestureMonitors()
         #if DEBUG
@@ -184,7 +176,8 @@ final class MultitouchTrigger {
             return false
         }
 
-        let allowsRapidRepeat = resolvedWindowAction(from: gesture)?.allowsRapidRepeat == true
+        let resolvedAction = resolvedWindowAction(from: gesture)
+        let allowsRapidRepeat = resolvedAction?.allowsRapidRepeat == true
         let activationContext = targetResolver.activationContext(
             for: gesture,
             touchID: systemGestureFilter.currentTouchID,
@@ -204,9 +197,12 @@ final class MultitouchTrigger {
         guard session.begin(
             activationContext: activationContext,
             gesture: gesture,
-            loopWasAlreadyOpen: loopWasAlreadyOpen
+            loopWasAlreadyOpen: loopWasAlreadyOpen,
+            needsWindow: needsWindow(gesture, resolvedAction: resolvedAction, fingerCount: fingerCount, context: activationContext)
         ) else {
-            if !activationContext.allows(gesture) {
+            if activationContext.startedOverExcludedApp {
+                log.info("Rejected \(gesture): started over an excluded app")
+            } else if !activationContext.allows(gesture) {
                 log.info("Rejected \(gesture): titlebar-only gesture didn't start on a window's titlebar")
             } else {
                 log.info("Rejected \(gesture): no target window")
@@ -224,7 +220,7 @@ final class MultitouchTrigger {
         }
 
         let recognizer = recognizerRegistry.entry(for: fingerCount)?.recognizer
-        session.setSwipeActivationDistance(recognizer?.minimumSwipeTranslation)
+        session.setSwipeActivationDistance(recognizer?.minimumSwipeDistance)
         session.setMagnifyActivationDistance(recognizer?.minimumMagnificationDistance)
 
         targetResolver.rememberRepeatableWindow(
@@ -338,7 +334,7 @@ final class MultitouchTrigger {
                 originCentroid: centroid,
                 fingerCount: fingerCount,
                 actionCount: actionCount,
-                swipeActivation: entry.recognizer.minimumSwipeTranslation,
+                swipeActivation: entry.recognizer.minimumSwipeDistance,
                 swipeStep: swipeStepSize,
                 magnifyActivation: entry.recognizer.minimumMagnificationDistance,
                 magnifyStep: magnifyStepSize,
@@ -351,9 +347,12 @@ final class MultitouchTrigger {
             guard debugContactsTask == nil else { return }
             debugContactsTask = Task { [weak self] in
                 guard let self else { return }
-                for await (_, contacts) in gestureMonitor.contacts() {
+                for await (device, contacts) in gestureMonitor.contacts() {
                     guard !Task.isCancelled else { break }
-                    debugOverlayController.updateRawContacts(contacts)
+                    debugOverlayController.updateRawContacts(
+                        contacts,
+                        surfaceSize: device.surfaceSize ?? SubsurfaceDevice.fallbackSurfaceSize
+                    )
                 }
             }
         }
@@ -375,9 +374,9 @@ final class MultitouchTrigger {
         if session.hasActivated { return true }
 
         var openedLoop = false
-        if let window = session.pendingTargetWindow {
+        if let target = session.pendingTarget {
             do {
-                let result = try await openCallback(.init(.noSelection), window)
+                let result = try await openCallback(.init(.noSelection), target)
                 openedLoop = result == .opened
             } catch {
                 log.info("Failed to open Loop for \(fingerCount)-finger gesture: \(error.localizedDescription)")
@@ -487,29 +486,35 @@ extension MultitouchTrigger {
 
     func triggerRadialMenuAction(
         at index: Int,
-        from actions: ArraySlice<RadialMenuAction>,
+        from actions: ArraySlice<RadialMenuBinding>,
         reverse: Bool = false,
         canAdvanceCycle: Bool = true
     ) {
         guard actions.indices.contains(index) else { return }
         let action = actions[index]
 
-        let resolvedAction: WindowAction = switch action.type {
-        case let .custom(windowAction):
-            windowAction
-        case let .keybindReference(id):
-            resolveKeybindReference(id)
-        }
+        changeAction(resolve(action), reverse: reverse, canAdvanceCycle: canAdvanceCycle)
+    }
 
-        changeAction(resolvedAction, reverse: reverse, canAdvanceCycle: canAdvanceCycle)
+    /// A radial menu only needs a window if none of its slots or eligible directional overrides can run without one
+    private func needsWindow(
+        _ gesture: GestureBinding,
+        resolvedAction: WindowAction?,
+        fingerCount: Int,
+        context: MultitouchGestureActivationContext
+    ) -> Bool {
+        if let resolvedAction { return !canSelectWithoutWindow(resolvedAction) }
+        guard gesture.kind == .radialMenu else { return true }
+        let entry = recognizerRegistry.entry(for: fingerCount)
+        let overrides = ((entry?.directionalGestures ?? []) + [entry?.magnifyInGesture, entry?.magnifyOutGesture].compactMap(\.self))
+            .filter(context.allows)
+        let reachable = radialMenuActions.map(resolve) + overrides.compactMap(resolvedWindowAction)
+        return !reachable.contains(where: canSelectWithoutWindow)
     }
 
     func resolvedWindowAction(from gesture: GestureBinding) -> WindowAction? {
-        guard case let .singleAction(actionType) = gesture.action else { return nil }
-        switch actionType {
-        case let .custom(action): return action
-        case let .keybindReference(id): return resolveKeybindReference(id)
-        }
+        guard gesture.bindingTarget != nil else { return nil }
+        return resolve(gesture)
     }
 
     func triggerSingleAction(from gesture: GestureBinding, reverse: Bool = false, canAdvanceCycle: Bool = true) {
@@ -520,17 +525,17 @@ extension MultitouchTrigger {
     func triggerSwitchedGesture(_ gesture: GestureBinding, session: MultitouchGestureSession) {
         triggerSingleAction(from: gesture, canAdvanceCycle: !session.isRevisitingAction)
 
-        if let window = session.pendingTargetWindow,
+        if case let .window(window)? = session.pendingTarget,
            resolvedWindowAction(from: gesture)?.allowsRapidRepeat == true {
             targetResolver.rememberRepeatableWindow(window, allowsRapidRepeat: true)
         }
     }
 
-    private func resolveKeybindReference(_ id: UUID) -> WindowAction {
-        if let cached = windowActionCache.actionsByIdentifier[id] {
-            return cached
+    private func resolve(_ binding: some ActionBinding) -> WindowAction {
+        if let action = binding.resolvedAction(with: WindowActionCache.shared.linkResolver) {
+            return action
         }
-        log.warn("Gesture references keybind \(id) that no longer exists")
-        return Self.failedToResolveKeybindAction
+        log.warn("Binding links to \(binding.bindingTarget?.link.map(String.init(describing:)) ?? "a binding") that no longer exists")
+        return Self.unresolvedLinkAction
     }
 }

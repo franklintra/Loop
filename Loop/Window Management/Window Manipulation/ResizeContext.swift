@@ -45,7 +45,7 @@ final class ResizeContext {
 
     private(set) var cachedTargetFrame: ComputedFrame = .zero
     private var needsRecompute: Bool = false
-    private var cycleActionCoordinator = CycleActionCoordinator()
+    private var cycleActionCoordinator: CycleActionCoordinator
     var lastAppliedFrame: CGRect?
 
     init(
@@ -56,7 +56,8 @@ final class ResizeContext {
         padding: PaddingConfiguration? = nil,
         action: WindowAction = .init(.noSelection),
         parentAction: WindowAction? = nil,
-        initialMousePosition: CGPoint = .zero
+        initialMousePosition: CGPoint = .zero,
+        cycleKeys: @escaping CycleActionCoordinator.KeyLookup = { WindowActionCache.shared.keys(for: $0) }
     ) {
         let frame = initialFrame ?? window?.frame ?? .zero
         let bounds = bounds ?? screen?.cgSafeScreenFrame ?? .zero
@@ -72,6 +73,7 @@ final class ResizeContext {
         self.parentAction = parentAction
         self.initialMousePosition = initialMousePosition
         self.needsRecompute = !action.direction.isNoOp
+        self.cycleActionCoordinator = CycleActionCoordinator(keys: cycleKeys)
     }
 
     func setScreen(to screen: NSScreen?) {
@@ -141,10 +143,19 @@ final class ResizeContext {
             in: cycleAction,
             currentAction: action,
             currentParentAction: parentAction,
-            recordedAction: resolvedRecord?.currentAction,
+            recordedAction: recordedAction(in: cycleAction),
             restartAtBeginningWhenInterrupted: restartAtBeginningWhenInterrupted,
             mode: mode
         )
+    }
+
+    /// The window's last action, or the last desktop switch when that's the one in the cycle
+    private func recordedAction(in cycleAction: WindowAction) -> WindowAction? {
+        let children = cycleAction.cycleActions ?? []
+        if let recorded = resolvedRecord?.currentAction, children.contains(where: { $0.id == recorded.id }) {
+            return recorded
+        }
+        return WindowActionEngine.shared.lastDesktopSwitch
     }
 
     func commitCycleAction(

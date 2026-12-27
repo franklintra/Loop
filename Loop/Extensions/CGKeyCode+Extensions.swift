@@ -137,6 +137,9 @@ extension CGKeyCode {
 
     static let kVK_Globe_Emoji: CGKeyCode = 0xB3
 
+    /// Not a physical key. Tools like Logi Options+ send it with modifier flags to press modifiers alone, with no `flagsChanged` event
+    static let kVK_Placeholder: CGKeyCode = 0xFFFF
+
     /// ISO keyboards only
     static let kVK_ISO_Section: CGKeyCode = 0x0A
 
@@ -155,10 +158,6 @@ extension CGKeyCode {
     /// This function attempts to try and restore the "original" key.
     /// - Parameter isFnPressed: whether Fn is physically held, as tracked by ``FnKeyState``.
     func baseKey(isFnPressed: Bool) -> CGKeyCode {
-        if self == .kVK_ANSI_KeypadEnter {
-            return .kVK_Return
-        }
-
         if isFnPressed {
             switch self {
             case .kVK_Home: return .kVK_LeftArrow
@@ -166,11 +165,18 @@ extension CGKeyCode {
             case .kVK_PageDown: return .kVK_DownArrow
             case .kVK_PageUp: return .kVK_UpArrow
             case .kVK_ForwardDelete: return .kVK_Delete
+            case .kVK_ANSI_KeypadEnter: return .kVK_Return
             default: break
             }
         }
 
         return self
+    }
+
+    /// Whether the key is held, asking the WindowServer, which can be slow.
+    /// The session state misses keys Loop consumed, and the HID state can miss keys other apps post.
+    func isHeld() -> Bool {
+        CGEventSource.keyState(.hidSystemState, key: self) || CGEventSource.keyState(.combinedSessionState, key: self)
     }
 
     var baseModifier: CGKeyCode {
