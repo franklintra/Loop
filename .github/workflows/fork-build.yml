@@ -16,26 +16,26 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-26
+    # The same image and Xcode as upstream's dev-build.yml. On macos-26, the
+    # actool of Xcode 26.6 crashes on the .icon files.
+    runs-on: xcode-27
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Select the newest Xcode 26
-        run: |
-          x=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)
-          sudo xcode-select -s "$x" && xcodebuild -version
+      - name: Select Xcode 27.0
+        run: sudo xcode-select -s /Applications/Xcode_27.0.app && xcodebuild -version
       - uses: actions/cache@v4
         with:
           path: |
             build/DerivedData
             build/SourcePackages
-          key: fork-xcode26-${{ hashFiles('**/Package.resolved', '**/project.pbxproj') }}-${{ github.sha }}
+          key: fork-xcode27-${{ hashFiles('**/Package.resolved', '**/project.pbxproj') }}-${{ github.sha }}
           restore-keys: |
-            fork-xcode26-${{ hashFiles('**/Package.resolved', '**/project.pbxproj') }}-
-            fork-xcode26-
+            fork-xcode27-${{ hashFiles('**/Package.resolved', '**/project.pbxproj') }}-
+            fork-xcode27-
       - name: Set the version
         run: |
           sed -i "" -e "s/^VERSION = .*/VERSION = 1.4.2/" -e "s/^BUILD_NUMBER = .*/BUILD_NUMBER = $(git rev-list --count HEAD)/" Loop/Config.xcconfig
