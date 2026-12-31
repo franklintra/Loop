@@ -20,7 +20,9 @@ jobs:
   build:
     # The same image and Xcode as upstream's dev-build.yml. On macos-26, the
     # actool of Xcode 26.6 crashes on the .icon files.
-    runs-on: xcode-27
+    # The variable MAC_RUNNER of the repo picks the machine: an Avrea Mac when it
+    # is set (`mac-app runner avrea`), GitHub's own when it is not.
+    runs-on: ${{ vars.MAC_RUNNER || 'xcode-27' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
